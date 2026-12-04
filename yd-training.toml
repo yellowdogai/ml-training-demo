@@ -1,9 +1,58 @@
-# Where training may run, read by configure.py.
+# Where training runs.
 #
+#   [clouds.*]   what train.py --cloud uses: YellowDog names only
+#   [pool]       single-node runs, the same in every cloud
+#   [multinode]  train.py --nodes 2, the same in every cloud
+#   [aws]        what configure.py sets up in AWS
+#   [gcp]        what configure_gcp.py sets up in Google Cloud
+
+# --- What train.py runs on ------------------------------------------------------------
+#
+# One entry per cloud; train.py --cloud <name> picks one, and there is no default.
+# Each entry names only YellowDog things, which that cloud's setup script makes:
+#
+#   worker_tag          single-node runs go to the standing worker pool with this tag
+#   multinode_template  --nodes 2: a pool for each run, from this compute requirement template
+#
+# train.py has no code for any one cloud. To switch clouds, pass another --cloud.
+# To add a cloud (or a second AWS account, or other GPUs), add an entry here and
+# make a pool with its tag and a template with its name, however you like.
+[clouds.aws]
+worker_tag = "yd-training-aws"
+multinode_template = "yd-training-multinode-aws"
+
+[clouds.gcp]
+worker_tag = "yd-training-gcp"
+multinode_template = "yd-training-multinode-gcp"
+
+# --- Single-node runs: each cloud's standing worker pool ------------------------------
+#
+# It starts with no nodes, so nothing is billed until a task waits.
+[pool]
+max_nodes = 1            # the most instances at once, and so the cost ceiling
+idle_node_minutes = 5    # a node with no work is terminated after this long
+node_boot_minutes = 15   # a node that hasn't registered by then counts as failed
+
+# --- Multi-node runs: train.py --nodes 2 --cloud <name> -------------------------------
+#
+# Every node of a run starts in one zone, placed close together for low latency
+# between them (an AWS cluster placement group, or a Google Cloud compact placement
+# policy), or none does. YellowDog makes one node "main", with the pool's one
+# worker, and the others "secondary", with none: the task runs on main and starts
+# the rest of the training on the secondary over SSH. Each run gets a pool of its
+# own, which train.py shuts down when the run ends.
+[multinode]
+nodes = 2
+idle_pool_minutes = 15   # the run's pool shuts itself down after this long idle, if train.py isn't following it
+node_boot_minutes = 20
+
+# --- AWS: python configure.py ---------------------------------------------------------
+[aws]
 # YellowDog tries the regions in this order: every availability zone in the first
 # region, then the next region, until one has capacity. Each region needs only a
 # VPC whose subnets reach the internet (through an internet gateway or a NAT
-# gateway); configure.py finds the subnets and uses the VPC's default security group.
+# gateway); configure.py finds the subnets and adds security groups. The IAM policy
+# only allows these regions and instance_type.
 regions = [
   "eu-west-2",       # London
   "eu-west-3",       # Paris
@@ -24,7 +73,7 @@ regions = [
 # every region, or use an ID and a single region.
 # vpc = "my-vpc"
 
-instance_type = "g5.xlarge"   # 1 x NVIDIA A10G
+instance_type = "g5.xlarge"   # 1 x NVIDIA A10G, up to 10 Gbps network
 boot_volume_gb = 100
 
 # Ubuntu 24.04 with the NVIDIA driver: AWS's Deep Learning Base AMI, looked up in
@@ -36,8 +85,27 @@ ami_parameter = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu
 iam_user = "yd-training-provisioner"
 credential = "yd-training/yd-training-aws"
 
-# The worker pool. It starts with no nodes, so nothing is billed until a task waits.
-[pool]
-max_nodes = 1            # the most instances at once, and so the cost ceiling
-idle_node_minutes = 5    # a node with no work is terminated after this long
-node_boot_minutes = 15   # a node that hasn't registered by then counts as failed
+# --- Google Cloud: python configure_gcp.py --------------------------------------------
+[gcp]
+# Required, and never taken from gcloud's default: the project VMs are billed to.
+# Or GCP_PROJECT in .env, which wins.
+# project = "my-project"
+region = "us-central1"
+# Tried in order. For a multi-node run, each zone is a whole placement: every node
+# in one zone, or none.
+zones = ["us-central1-a", "us-central1-b", "us-central1-c"]
+machine_type = "g2-standard-8"   # 1 x NVIDIA L4, 16 Gbps network
+boot_volume_gb = 100
+# Ubuntu 24.04 with NVIDIA driver 580: a Deep Learning VM image family. Check it
+# resolves: gcloud compute images describe-from-family <family> --project deeplearning-platform-release
+image = "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2404-nvidia-580"
+network = "default"
+# subnetwork = "my-subnet"   # needed for a custom-mode network
+# A public IP gives the nodes outbound internet. Set false only if the network has Cloud NAT.
+public_ip = true
+# Service accounts configure_gcp.py creates: one YellowDog provisions with, whose
+# key goes in the keyring below, and one for the nodes, with no roles, which the
+# firewall rule between nodes is keyed on.
+provisioner = "yd-training-provisioner"
+node_account = "yd-training-node"
+credential = "yd-training/yd-training-gcp"

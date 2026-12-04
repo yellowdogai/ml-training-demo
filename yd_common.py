@@ -1,7 +1,9 @@
-"""What the two scripts share: settings from .env, and the platform client."""
+"""What the scripts share: settings from .env and yd-training.toml, and the platform client."""
 
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 from dotenv import load_dotenv
 from yellowdog_client import PlatformClient
@@ -12,11 +14,33 @@ load_dotenv()
 
 DEFAULT_URL = "https://portal.yellowdog.ai/api"
 DEFAULT_NAMESPACE = "development"
-# The link between the two scripts: tasks only run on workers with this tag.
-DEFAULT_WORKER_TAG = "yd-training"
-
 NAMESPACE = os.environ.get("YD_NAMESPACE", DEFAULT_NAMESPACE)
-WORKER_TAG = os.environ.get("YD_WORKER_TAG", DEFAULT_WORKER_TAG)
+# Not config.toml: the YellowDog CLI reads a file of that name in the current directory as its own.
+CONFIG = Path(__file__).resolve().parent / "yd-training.toml"
+
+
+def load_toml(path: Path = CONFIG) -> dict:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def clouds(path: Path = CONFIG) -> dict[str, dict]:
+    """yd-training.toml's [clouds.*]: for each, the YellowDog names train.py uses there."""
+    found = load_toml(path).get("clouds", {})
+    if not found:
+        raise SystemExit(f"{path.name} has no [clouds.<name>] entries")
+    return found
+
+
+def cloud(name: str, path: Path = CONFIG) -> dict:
+    """One [clouds.<name>] entry: worker_tag and multinode_template, as YellowDog names them."""
+    entries = clouds(path)
+    if name not in entries:
+        raise SystemExit(f"no [clouds.{name}] in {path.name}; there is: {', '.join(entries)}")
+    entry = entries[name]
+    missing = [key for key in ("worker_tag", "multinode_template") if not entry.get(key)]
+    if missing:
+        raise SystemExit(f"[clouds.{name}] in {path.name} needs {', '.join(missing)}")
+    return {**entry, "name": name}
 
 
 def missing_env(*names: str) -> bool:

@@ -4,6 +4,7 @@
 yellowdog-sdk==15.9.3
 yellowdog-cli==15.9.0
 python-dotenv==1.0.1
+cryptography==51.0.0   # train.py --nodes: an SSH key pair per run, for the nodes only
 jupyterlab==4.5.0
 plotly==6.3.1
 pandas==2.3.3

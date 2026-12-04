@@ -36,8 +36,8 @@ def stub_client(statuses, failed_tasks=()):
 
 
 class SubmitTaskTest(unittest.TestCase):
-    def run_main(self, client, *extra):
-        argv = ["train.py", "--hf-repo", "org/name", "--worker-tag", "tag", *extra]
+    def run_main(self, client, *extra, cloud="aws"):
+        argv = ["train.py", "--hf-repo", "org/name", "--worker-tag", "tag", *(["--cloud", cloud] if cloud else []), *extra]
         with mock.patch.object(sys, "argv", argv), mock.patch.dict("os.environ", ENV), mock.patch.object(
             submit_task, "make_client", return_value=client
         ), mock.patch.object(submit_task.time, "sleep"), mock.patch.object(
@@ -133,6 +133,24 @@ class SubmitTaskTest(unittest.TestCase):
                 submit_task.plan_runs("r", sweep=[bad])
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             self.run_main(mock.MagicMock(), "--sweep", '[{"epochs": "x"}]')
+
+    def test_every_run_needs_the_cloud_named(self):
+        for extra in ((), ("--nodes", "2")):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr") as stderr:
+                self.run_main(mock.MagicMock(), "--dry-run", *extra, cloud=None)
+            self.assertIn("--cloud aws or --cloud gcp", "".join(str(c) for c in stderr.write.call_args_list))
+        with mock.patch("builtins.print"):
+            self.assertEqual(self.run_main(mock.MagicMock(), "--nodes", "2", "--dry-run", cloud="gcp"), 0)
+
+    def test_the_cloud_only_picks_yellowdog_names(self):
+        args = submit_task.default_options(cloud="gcp", nodes=1)
+        target, settings = submit_task.resolve_target(args, "yd-training-20261204-120000")
+        self.assertIsNone(settings)
+        self.assertEqual(args.worker_tag, "yd-training-gcp")
+        args = submit_task.default_options(cloud="aws", nodes=2)
+        target, settings = submit_task.resolve_target(args, "yd-training-20261204-120000")
+        self.assertEqual(target["multinode_template"], "yd-training-multinode-aws")
+        self.assertEqual(args.worker_tag, "yd-training-aws-20261204-120000")
 
     def test_dry_run_does_not_print_the_token(self):
         with mock.patch("builtins.print") as printed:

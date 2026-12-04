@@ -1,4 +1,4 @@
-"""Set up everything training needs in AWS and YellowDog, from yd-training.toml.
+"""Set up everything train.py --cloud aws needs in AWS and YellowDog, from yd-training.toml.
 
   python configure.py --dry-run    # look up each region and show the plan; changes nothing
   python configure.py              # set up, or bring up to date; safe to re-run
@@ -11,12 +11,16 @@ What it does, in order:
    this is the same whatever regions you use.
 2. YellowDog keyring: an access key for that user, stored in a keyring. The key
    is never printed or written to disk. A new keyring's password is printed once.
-3. Regions: for each region in yd-training.toml, the AMI, the subnets that reach the
-   internet in zones offering the instance type, and the VPC's default security
-   group. Nothing is created in AWS here. From these it makes a YellowDog image
+3. Regions: for each region in yd-training.toml, the AMI and the subnets that reach
+   the internet in zones offering the instance type. It creates a security group,
+   yd-training, with no inbound rules in each VPC. From these it makes a YellowDog image
    family (an image per region), a compute source per subnet, and a compute
-   requirement template that tries the sources in order.
-4. Worker pool: replaces any pool with this worker tag with a new one that starts
+   requirement template that tries the sources in order. For multi-node runs, a
+   second template, named by multinode_template in [clouds.aws], whose sources
+   launch every node of a run at once in a cluster placement group; and a second
+   security group, yd-training-multinode, that admits only its own members. Both
+   templates name the image family, so a pool needs nothing AWS-specific.
+4. Worker pool: replaces any pool with [clouds.aws]'s worker tag with a new one that starts
    empty, scales up when a task is waiting and back to zero when idle. A pool
    copies its template and boot script when it is made, so this is how changes
    to either take effect. A pool with a task running is left alone.
@@ -33,7 +37,6 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -48,11 +51,9 @@ from yellowdog_client.model import (
     WorkerPoolSearch,
 )
 
-from yd_common import NAMESPACE, WORKER_TAG, make_client, missing_env
+from yd_common import CONFIG, NAMESPACE, cloud, load_toml, make_client, missing_env
 
 HERE = Path(__file__).resolve().parent
-# Not config.toml: the YellowDog CLI reads a file of that name in the current directory as its own.
-CONFIG = HERE / "yd-training.toml"
 POLICY = HERE / "aws-policy.json"
 USER_DATA = HERE / "worker-userdata.sh"
 # What step 3 generates for the YellowDog CLI. Specific to your account, so not committed.
@@ -61,10 +62,24 @@ IMAGE_FAMILY = "ubuntu-24-nvidia"
 # Every instance gets this tag, and the IAM policy only allows instances that have it.
 PROJECT_TAG = {"Project": "yd-training"}
 ENDED = {"SHUTDOWN", "TERMINATED"}
+# Created in each VPC with no inbound rules, so nodes share a network with nothing else.
+SECURITY_GROUP = "yd-training"
+# For multi-node runs: inbound only from itself, so the nodes of a
+# run can reach each other (SSH on multinode.SSH_PORT, torchrun, NCCL) and nothing else can.
+MULTINODE_SECURITY_GROUP = "yd-training-multinode"
 
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def load_config(path: Path = CONFIG) -> dict:
+    """yd-training.toml's [aws], with the shared [pool] and [multinode], and [clouds.aws] as "target"."""
+    toml = load_toml(path)
+    if not toml.get("aws"):
+        raise SystemExit(f"{path.name} has no [aws] section")
+    return {**toml["aws"], "pool": toml.get("pool", {}), "multinode": toml.get("multinode", {}),
+            "target": cloud("aws", path)}
 
 
 # --- AWS --------------------------------------------------------------------------
@@ -82,15 +97,38 @@ def account_id() -> str:
     return aws("sts", "get-caller-identity")["Account"]
 
 
-def ensure_iam_user(user: str) -> None:
+def render_policy(config: dict) -> str:
+    """aws-policy.json for this account, instance type and regions, compacted.
+
+    Compact because IAM limits a user's inline policy to 2,048 characters.
+    """
+    def fill(value):
+        if value == ["REGIONS"]:
+            return list(config["regions"])
+        if isinstance(value, str):
+            return value.replace("ACCOUNT_ID", account).replace("INSTANCE_TYPE", config["instance_type"])
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        if isinstance(value, dict):
+            return {k: fill(v) for k, v in value.items()}
+        return value
+
+    account = account_id()
+    policy = json.dumps(fill(json.loads(POLICY.read_text(encoding="utf-8"))), separators=(",", ":"))
+    if len(policy) > 2048:
+        raise SystemExit(f"{POLICY.name} for {len(config['regions'])} regions is {len(policy)} characters, over IAM's "
+                         "2,048: list fewer regions, or attach it as a managed policy instead")
+    return policy
+
+
+def ensure_iam_user(user: str, config: dict) -> None:
     try:
         aws("iam", "get-user", "--user-name", user)
         log(f"  IAM user {user} exists")
     except RuntimeError:
         aws("iam", "create-user", "--user-name", user, "--tags", "Key=Project,Value=yd-training")
         log(f"  created IAM user {user}")
-    # Compact: IAM limits a user's inline policy to 2,048 characters.
-    policy = json.dumps(json.loads(POLICY.read_text(encoding="utf-8").replace("ACCOUNT_ID", account_id())), separators=(",", ":"))
+    policy = render_policy(config)
     aws("iam", "put-user-policy", "--user-name", user, "--policy-name", "yellowdog-provisioning",
         "--policy-document", policy)
     log(f"  applied {POLICY.name}")
@@ -105,7 +143,7 @@ def ensure_credential(client, user: str, keyring: str, name: str, rotate: bool) 
     if keyring not in keyrings:
         created = client.keyring_client.add_keyring(keyring, "AWS credential YellowDog launches training nodes with")
         password = created.keyringPassword
-        log(f"  created keyring {keyring}. Store its password now; it is not shown again: {password}")
+        log(f"  created keyring {keyring}")
         existing = set()
     else:
         existing = {c.name for c in client.keyring_client.get_keyring(keyrings[keyring].id).credentials or []}
@@ -152,6 +190,7 @@ class Region:
     ami_name: str = ""
     vpc: str = ""
     security_group: str = ""
+    multinode_security_group: str = ""
     subnets: list[Subnet] = field(default_factory=list)
     problem: str = ""
 
@@ -193,6 +232,47 @@ def vpc_setting(config: dict) -> str | None:
     return os.environ.get("AWS_VPC") or config.get("vpc")
 
 
+def find_security_group(region: str, vpc: str, name: str = SECURITY_GROUP) -> str:
+    """The project's security group in this VPC, or "" if it hasn't been created yet."""
+    groups = aws("ec2", "describe-security-groups", "--filters", f"Name=vpc-id,Values={vpc}",
+                 f"Name=group-name,Values={name}", region=region)["SecurityGroups"]
+    if groups and groups[0].get("Tags", []) and {"Key": "Project", "Value": PROJECT_TAG["Project"]} in groups[0]["Tags"]:
+        return groups[0]["GroupId"]
+    if groups:
+        raise LookupError(f"security group {name} exists but isn't tagged Project={PROJECT_TAG['Project']}")
+    return ""
+
+
+def ensure_security_groups(regions: list["Region"], multinode: bool = False) -> None:
+    """Create the project's security groups where they're missing: no inbound rules, all outbound.
+
+    With multinode, also one whose members may reach each other on any port, and
+    that nothing else may reach.
+    """
+    tags = f"ResourceType=security-group,Tags=[{{Key=Project,Value={PROJECT_TAG['Project']}}}]"
+
+    def create(region: Region) -> None:
+        if not region.security_group:
+            region.security_group = aws(
+                "ec2", "create-security-group", "--group-name", SECURITY_GROUP, "--vpc-id", region.vpc,
+                "--description", "yd-training nodes: outbound only", "--tag-specifications", tags, region=region.name,
+            )["GroupId"]
+            log(f"  {region.name:15} created security group {region.security_group}")
+        if multinode and not region.multinode_security_group:
+            group = aws(
+                "ec2", "create-security-group", "--group-name", MULTINODE_SECURITY_GROUP, "--vpc-id", region.vpc,
+                "--description", "yd-training multi-node: inbound from itself only", "--tag-specifications", tags,
+                region=region.name,
+            )["GroupId"]
+            aws("ec2", "authorize-security-group-ingress", "--group-id", group,
+                "--ip-permissions", f"IpProtocol=-1,UserIdGroupPairs=[{{GroupId={group}}}]", region=region.name)
+            region.multinode_security_group = group
+            log(f"  {region.name:15} created security group {group} (multi-node)")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(create, regions))
+
+
 def discover(name: str, config: dict) -> Region:
     region = Region(name)
     instance_type = config["instance_type"]
@@ -217,10 +297,8 @@ def discover(name: str, config: dict) -> Region:
         if not region.subnets:
             raise LookupError(f"no subnet with an internet route in a zone offering {instance_type}")
 
-        region.security_group = aws(
-            "ec2", "describe-security-groups",
-            "--filters", f"Name=vpc-id,Values={region.vpc}", "Name=group-name,Values=default", region=region.name,
-        )["SecurityGroups"][0]["GroupId"]
+        region.security_group = find_security_group(region.name, region.vpc)
+        region.multinode_security_group = find_security_group(region.name, region.vpc, MULTINODE_SECURITY_GROUP)
     except (LookupError, RuntimeError, KeyError, IndexError) as error:
         region.problem = str(error)
     return region
@@ -229,7 +307,7 @@ def discover(name: str, config: dict) -> Region:
 def discover_all(config: dict) -> list[Region]:
     names = config.get("regions", [])
     if not names:
-        raise SystemExit(f"{CONFIG.name} lists no regions")
+        raise SystemExit(f"{CONFIG.name} lists no regions in [aws]")
     log(f"looking up {len(names)} regions...")
     with ThreadPoolExecutor(max_workers=8) as pool:
         regions = list(pool.map(lambda name: discover(name, config), names))
@@ -285,7 +363,7 @@ def build_resources(regions: list[Region], config: dict, namespace: str) -> list
                     "securityGroupId": r.security_group,
                     "assignPublicIp": subnet.public,
                     "instanceType": instance_type,
-                    # "*" lets the worker pool supply the image family, which picks this region's AMI.
+                    # "*": the template's image family, which picks this region's AMI.
                     "imageId": "*",
                     "bootVolumeSizeGb": config.get("boot_volume_gb", 100),
                     "instanceTags": PROJECT_TAG,
@@ -298,10 +376,65 @@ def build_resources(regions: list[Region], config: dict, namespace: str) -> list
         "name": template_name(config),
         "description": f"{instance_type} in {len(regions)} regions, tried in order: {', '.join(r.name for r in regions)}",
         "strategyType": "co.yellowdog.platform.model.WaterfallProvisionStrategy",
-        "imagesId": "*",
+        # The family has an image per region; YellowDog picks the one for the region a node starts in.
+        "imagesId": f"{namespace}/{IMAGE_FAMILY}",
         "sources": [{"sourceTemplateId": f"{namespace}/{s['source']['name']}"} for s in sources],
     }
     return [family, *sources, template]
+
+
+def multinode_template_name(config: dict) -> str:
+    """Named by [clouds.aws], which is how train.py --nodes 2 --cloud aws finds it."""
+    return config["target"]["multinode_template"]
+
+
+def build_multinode_resources(regions: list[Region], config: dict, namespace: str) -> list[dict]:
+    """For train.py --nodes 2: a source per subnet that launches every node of a run at
+    once, in a cluster placement group of its own, or none; and a template that tries
+    them in order. A run is never split across zones."""
+    instance_type = config["instance_type"]
+    nodes = config["multinode"].get("nodes", 2)
+    sources = []
+    for r in regions:
+        for subnet in r.subnets:
+            sources.append({
+                "resource": "ComputeSourceTemplate",
+                "namespace": namespace,
+                "description": f"{nodes} x {instance_type} in a cluster placement group in {subnet.zone}",
+                "source": {
+                    "type": "co.yellowdog.platform.model.AwsInstancesComputeSource",
+                    "name": f"{instance_type.replace('.', '-')}-{subnet.zone}-compact",
+                    "credential": config["credential"],
+                    "region": r.name,
+                    "availabilityZone": subnet.zone,
+                    "subnetId": subnet.id,
+                    "securityGroupId": r.multinode_security_group,
+                    "assignPublicIp": subnet.public,
+                    "instanceType": instance_type,
+                    "imageId": "*",
+                    "bootVolumeSizeGb": config.get("boot_volume_gb", 100),
+                    "instanceTags": PROJECT_TAG,
+                    "createClusterPlacementGroup": True,
+                    # All the run's nodes in one request, or none from this source.
+                    "limit": nodes,
+                    "specifyMinimum": True,
+                },
+            })
+    template = {
+        "resource": "ComputeRequirementTemplate",
+        "type": "co.yellowdog.platform.model.ComputeRequirementStaticTemplate",
+        "namespace": namespace,
+        "name": multinode_template_name(config),
+        "description": f"{nodes} x {instance_type} in a cluster placement group, zones tried in order",
+        "strategyType": "co.yellowdog.platform.model.WaterfallProvisionStrategy",
+        "imagesId": f"{namespace}/{IMAGE_FAMILY}",
+        "sources": [{"sourceTemplateId": f"{namespace}/{s['source']['name']}"} for s in sources],
+    }
+    return [*sources, template]
+
+
+def all_resources(regions: list[Region], config: dict, namespace: str) -> list[dict]:
+    return build_resources(regions, config, namespace) + build_multinode_resources(regions, config, namespace)
 
 
 def yd_path() -> str | None:
@@ -321,13 +454,15 @@ def yd_cli(*args: str) -> None:
 
 # --- Worker pool ------------------------------------------------------------------
 
-def our_pools(client, namespace: str, worker_tag: str):
+def our_pools(client, namespace: str, worker_tag: str, prefix: bool = False):
+    """Live pools with this worker tag; with prefix, any whose tag starts with it and a hyphen."""
     # Searched by namespace: listing every pool needs a global permission.
     for summary in client.worker_pool_client.get_worker_pools(WorkerPoolSearch(namespace=namespace)).list_all():
         if summary.status is None or summary.status.name in ENDED:
             continue
         pool = client.worker_pool_client.get_worker_pool_by_id(summary.id)
-        if getattr(pool, "properties", None) and pool.properties.workerTag == worker_tag:
+        tag = pool.properties.workerTag if getattr(pool, "properties", None) else None
+        if tag and (tag.startswith(f"{worker_tag}-") if prefix else tag == worker_tag):
             yield summary
 
 
@@ -354,16 +489,15 @@ def pool_sources(client, namespace: str, worker_tag: str) -> list[dict]:
     return rows
 
 
-def build_pool_request(config: dict, namespace: str, worker_tag: str, template_id: str, family_id: str, name: str):
-    pool = config.get("pool", {})
+def build_pool_request(pool: dict, namespace: str, worker_tag: str, template_id: str, name: str):
+    """A scale-to-zero pool for single-node runs: the same in every cloud, since the
+    template supplies the sources and the image. pool is yd-training.toml's [pool]."""
     usage = ComputeRequirementTemplateUsage(
         templateId=template_id,
         requirementName=name,
         requirementNamespace=namespace,
         requirementTag=worker_tag,
         targetInstanceCount=0,
-        # The family has an image per region; the platform picks the one for the region a node starts in.
-        imagesId=family_id,
         userData=USER_DATA.read_text(encoding="utf-8").replace("\r\n", "\n"),
     )
     properties = ProvisionedWorkerPoolProperties(
@@ -380,17 +514,20 @@ def build_pool_request(config: dict, namespace: str, worker_tag: str, template_i
     return usage, properties
 
 
-def replace_pool(client, config: dict, namespace: str, worker_tag: str) -> None:
+def replace_pool(client, pool: dict, namespace: str, worker_tag: str, template: str) -> None:
+    """Replace the standing pool with this worker tag by a new one from the named template.
+
+    Used for every cloud: configure_gcp.py calls it too.
+    """
     existing = list(our_pools(client, namespace, worker_tag))
     busy = [p for p in existing if p.claimedWorkerCount or p.workingWorkerCount]
     if busy:
         log(f"  left worker pool {busy[0].name} alone: it is running a task. Re-run when it is idle.")
         return
-    template = client.compute_client.get_compute_requirement_template_by_name(namespace, template_name(config))
-    family = client.images_client.get_image_family_by_name(namespace, IMAGE_FAMILY)
+    found = client.compute_client.get_compute_requirement_template_by_name(namespace, template)
     # A shut-down pool keeps its name, so each pool gets a new one.
-    name = f"{worker_tag}-{datetime.now():%Y%m%d-%H%M%S}"
-    usage, properties = build_pool_request(config, namespace, worker_tag, template.id, family.id, name)
+    name = f"{worker_tag}-pool-{datetime.now():%Y%m%d-%H%M%S}"
+    usage, properties = build_pool_request(pool, namespace, worker_tag, found.id, name)
     created = client.worker_pool_client.provision_worker_pool(usage, properties)
     log(f"  created worker pool {name}: 0 to {properties.maxNodes} nodes, tag {worker_tag}")
     for old in existing:
@@ -402,24 +539,69 @@ def replace_pool(client, config: dict, namespace: str, worker_tag: str) -> None:
 
 # --- Teardown ---------------------------------------------------------------------
 
+def delete_security_groups(config: dict) -> None:
+    def delete(name: str) -> str:
+        lines = []
+        for group_name in (SECURITY_GROUP, MULTINODE_SECURITY_GROUP):
+            try:
+                group = find_security_group(name, find_vpc(name, vpc_setting(config)), group_name)
+                if not group:
+                    continue
+                aws("ec2", "delete-security-group", "--group-id", group, region=name)
+                lines.append(f"deleted {group_name} {group}")
+            except (LookupError, RuntimeError) as error:
+                # Usually a node still shutting down: run --teardown again in a few minutes.
+                lines.append(f"{group_name} not deleted: {error}")
+        return f"  {name:15} {'; '.join(lines) or 'none'}"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for line in pool.map(delete, config["regions"]):
+            log(line)
+
+
+def shut_down_pools(client, namespace: str, worker_tag: str) -> None:
+    """The standing pool with this tag, and any multi-node run's pool (its tag starts with it)."""
+    for prefix in (False, True):
+        for pool in our_pools(client, namespace, worker_tag, prefix=prefix):
+            client.worker_pool_client.shutdown_worker_pool_by_id(pool.id)
+            log(f"  shut down {pool.name}")
+
+
+def remove_credential(client, keyring_and_name: str) -> None:
+    """Delete this credential, and the keyring once no other cloud's credential is in it."""
+    keyring, _, name = keyring_and_name.partition("/")
+    log(f"credential {keyring}/{name}")
+    try:
+        client.keyring_client.delete_credential_by_name(keyring, name)
+        log("  deleted")
+    except Exception as error:  # the SDK raises its own types; usually already gone
+        log(f"  not deleted: {error}")
+    try:
+        found = {k.name: k for k in client.keyring_client.find_all_keyrings()}.get(keyring)
+        if found is None:
+            return
+        left = [c.name for c in client.keyring_client.get_keyring(found.id).credentials or []]
+        if left:
+            log(f"  keyring {keyring} kept: it still holds {', '.join(left)}")
+        else:
+            client.keyring_client.delete_keyring_by_name(keyring)
+            log(f"  keyring {keyring} deleted: it was empty")
+    except Exception as error:
+        log(f"  keyring {keyring} not checked: {error}")
+
+
 def teardown(client, config: dict, namespace: str, worker_tag: str) -> None:
-    keyring, _, _ = config["credential"].partition("/")
     user = config["iam_user"]
     log("worker pools")
-    for pool in our_pools(client, namespace, worker_tag):
-        client.worker_pool_client.shutdown_worker_pool_by_id(pool.id)
-        log(f"  shut down {pool.name}")
+    shut_down_pools(client, namespace, worker_tag)
     log("YellowDog templates and image family")
     if not RESOURCES.exists():
-        RESOURCES.write_text(json.dumps(build_resources(discover_all(config), config, namespace), indent=2), encoding="utf-8")
+        RESOURCES.write_text(json.dumps(all_resources(discover_all(config), config, namespace), indent=2), encoding="utf-8")
     yd_cli("resource", "remove", "--namespace", namespace, str(RESOURCES))
     RESOURCES.unlink()
-    log(f"keyring {keyring}")
-    try:
-        client.keyring_client.delete_keyring_by_name(keyring)
-        log("  deleted")
-    except Exception as error:  # already gone
-        log(f"  not deleted: {error}")
+    log(f"security groups {SECURITY_GROUP} and {MULTINODE_SECURITY_GROUP}")
+    delete_security_groups(config)
+    remove_credential(client, config["credential"])
     log(f"IAM user {user}")
     try:
         for key in aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]:
@@ -437,7 +619,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--namespace", default=NAMESPACE)
-    parser.add_argument("--worker-tag", default=WORKER_TAG, help="Tasks reach the pool through this tag.")
+    parser.add_argument("--worker-tag", help="Overrides [clouds.aws] worker_tag: tasks reach the pool through this tag.")
     parser.add_argument("--dry-run", action="store_true", help="Look up the regions and show the plan; change nothing.")
     parser.add_argument("--rotate-key", action="store_true", help="Replace the AWS access key in the keyring.")
     parser.add_argument("--keep-pool", action="store_true", help="Don't replace the worker pool.")
@@ -445,17 +627,25 @@ def main() -> int:
     parser.add_argument("--yes", action="store_true", help="Don't ask before --teardown.")
     args = parser.parse_args()
 
-    config = tomllib.loads(args.config.read_text(encoding="utf-8"))
+    config = load_config(args.config)
+    args.worker_tag = args.worker_tag or config["target"]["worker_tag"]
     keyring, _, credential = config["credential"].partition("/")
     user = config["iam_user"]
 
     if args.dry_run:
         regions = discover_all(config)
-        resources = build_resources(regions, config, args.namespace)
         log(f"\nwould set up, in namespace {args.namespace}:")
         log(f"  IAM user {user} with {POLICY.name}, and its access key in keyring {keyring} as {credential}")
-        log(f"  image family {IMAGE_FAMILY}, {len(resources) - 2} compute sources in {len(regions)} regions,"
-            f" template {template_name(config)}")
+        missing = [r.name for r in regions if not r.security_group]
+        if missing:
+            log(f"  security group {SECURITY_GROUP}, no inbound rules, in {len(missing)} region(s): {', '.join(missing)}")
+        log(f"  image family {IMAGE_FAMILY}, {sum(len(r.subnets) for r in regions)} compute sources in"
+            f" {len(regions)} regions, template {template_name(config)}")
+        missing = [r.name for r in regions if not r.multinode_security_group]
+        if missing:
+            log(f"  security group {MULTINODE_SECURITY_GROUP}, inbound from itself only, in {len(missing)} region(s)")
+        log(f"  for train.py --cloud aws --nodes 2: as many sources again, each making a cluster placement"
+            f" group, and template {multinode_template_name(config)}")
         log(f"  a worker pool with tag {args.worker_tag}, replacing any idle one")
         return 0
 
@@ -470,25 +660,28 @@ def main() -> int:
             return 0
 
         log("1. AWS")
-        ensure_iam_user(user)
+        ensure_iam_user(user, config)
         log("2. YellowDog keyring")
-        ensure_credential(client, user, keyring, credential, args.rotate_key)
+        password = ensure_credential(client, user, keyring, credential, args.rotate_key)
+        if password:
+            # Only here, once: not logged anywhere else or written to a file.
+            log(f"  the keyring's password, which YellowDog can't show again. Save it in a password manager:\n"
+                f"    {password}")
         log("3. regions")
         regions = discover_all(config)
-        if not regions:
-            log("no usable region")
-            return 1
-        RESOURCES.write_text(json.dumps(build_resources(regions, config, args.namespace), indent=2) + "\n", encoding="utf-8")
+        ensure_security_groups(regions, multinode=True)
+        RESOURCES.write_text(json.dumps(all_resources(regions, config, args.namespace), indent=2) + "\n", encoding="utf-8")
         yd_cli("resource", "create", "--namespace", args.namespace, str(RESOURCES))
         log(f"  template {args.namespace}/{template_name(config)}: {sum(len(r.subnets) for r in regions)} sources")
+        log(f"  template {args.namespace}/{multinode_template_name(config)}: the same, in cluster placement groups")
         log("4. worker pool")
         if args.keep_pool:
             log("  kept (--keep-pool)")
         else:
-            replace_pool(client, config, args.namespace, args.worker_tag)
+            replace_pool(client, config["pool"], args.namespace, args.worker_tag, template_name(config))
     finally:
         client.close()
-    log("\ndone. Next: python train.py")
+    log("\ndone. Next: python train.py --cloud aws")
     return 0
 
 

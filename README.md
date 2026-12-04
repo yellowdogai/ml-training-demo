@@ -1,17 +1,29 @@
 # Training ML models in any Cloud with YellowDog and PyTorch
 
 This example trains a PyTorch model on a cloud GPU and publishes it to Hugging Face,
-using [YellowDog](https://yellowdog.ai) to find the GPU. YellowDog tries a list of AWS
-regions and availability zones in order and starts the instance in the first one with
-capacity. When the run ends, the instance is terminated, so you pay only while a task
-runs. This example uses AWS but is simple to extend to other clouds or on-premises compute.
+using [YellowDog](https://yellowdog.ai) to find the GPU, in **AWS or Google Cloud**.
+YellowDog tries a list of regions and zones in order and starts the instance in the
+first one with capacity. When the run ends, the instance is terminated, so you pay
+only while a task runs.
 
-There are two steps, each a script you run from your own machine:
+It can also train one model on **two GPU nodes at once** (PyTorch DDP), placed close
+together for low latency between them: in an AWS cluster placement group, or a Google
+Cloud compact placement policy. See [Multi-node](#multi-node-one-run-on-two-gpus-placed-close-together).
+
+**You choose the cloud on each run, and the client is the same for both.** `train.py
+--cloud aws` and `train.py --cloud gcp` run the same code. The cloud's name only picks
+two YellowDog names from `yd-training.toml`: a worker tag and a compute requirement
+template. Everything specific to a cloud lives in YellowDog, where that cloud's setup
+script put it. See [How switching clouds works](#how-switching-clouds-works).
 
 | Script | What it does | When to run it |
 |---|---|---|
-| `configure.py` | Sets up AWS and YellowDog: an IAM user, a keyring, the regions to try, and a worker pool | Once, and again after changing `yd-training.toml`. `--teardown` removes it all |
-| `train.py` | Submits the training task with the YellowDog Python SDK and follows it | Each time you want to train |
+| `configure.py` | Sets up AWS and YellowDog: an IAM user, a keyring credential, the regions to try, templates and a worker pool | Once, to use AWS, and again after changing `yd-training.toml`. `--teardown` removes it all |
+| `configure_gcp.py` | The same for Google Cloud: service accounts, a keyring credential, a firewall rule, templates and a worker pool | Once, to use Google Cloud. `--teardown` removes it all |
+| `train.py --cloud aws\|gcp` | Submits the training task with the YellowDog Python SDK and follows it | Each time you want to train |
+
+Set up one cloud or both. The steps below use AWS; [Or Google Cloud](#or-google-cloud)
+covers the other.
 
 `yd-training.ipynb` does the same in JupyterLab, with a live view of YellowDog finding a GPU
 (see [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab)).
@@ -35,7 +47,8 @@ train.py        ──task──▶  worker pool (0 nodes)  ──starts──�
 ```
 
 **In each region you only need a VPC with internet access.** Nodes need no storage
-bucket, IAM role or open ports. They make outbound connections only: to YellowDog, to
+bucket, IAM role or open ports: `configure.py` adds only a security group with no inbound
+rules, which is free. They make outbound connections only: to YellowDog, to
 package indexes, and to Hugging Face. Hugging Face is the only storage. It holds
 the dataset (copied there from `dataset/` by `train.py`), the model, and each run's
 log.
@@ -54,6 +67,12 @@ log.
   repository you'll publish to.
 - **On your machine:** Windows, macOS or Linux, with `git`. The setup script in step 1
   installs Python 3.12, the AWS CLI and everything else.
+- **For multi-node runs on AWS:** a G instance quota of at least 8 vCPUs in the
+  regions you use, since a run starts two `g5.xlarge` at once.
+- **For Google Cloud instead of, or as well as, AWS:** a project with billing, a quota
+  for L4 GPUs in the region (two for multi-node runs), and the
+  [gcloud CLI](https://cloud.google.com/sdk/docs/install), which the setup script
+  doesn't install.
 
 A run takes about 2 minutes on the GPU. A node also takes about 4 minutes to boot,
 and stays up for 5 idle minutes after the task, so a run bills roughly 12 minutes of
@@ -116,6 +135,7 @@ Sign in to AWS as someone who can create an IAM user, with `aws configure sso` o
 | `HF_TOKEN` | The Hugging Face write token |
 | `AWS_PROFILE` | Optional: the AWS CLI profile to use, if not your default |
 | `AWS_VPC` | Optional: your VPC's Name tag or ID, if not each region's default VPC |
+| `GCP_PROJECT` | Google Cloud only: the project to use, or set `project` in `[gcp]` |
 
 The scripts and the notebook read `.env`, and real environment variables override it.
 
@@ -128,10 +148,22 @@ python -m unittest discover tests
 
 ## 2. Configure AWS and YellowDog
 
-`yd-training.toml` says where to train. It lists the regions in the order YellowDog
-should try them. This example has 12, starting with London:
+`yd-training.toml` says where to train. Its `[aws]` section lists the regions in the
+order YellowDog should try them. This example has 12, starting with London:
 
 ```toml
+[clouds.aws]                                   # what train.py --cloud aws uses: YellowDog names only
+worker_tag = "yd-training-aws"                 # single-node runs: the pool configure.py makes
+multinode_template = "yd-training-multinode-aws"   # --nodes 2: a pool for each run, from this template
+
+[pool]                   # single-node pools, in every cloud
+max_nodes = 1            # the cost ceiling
+idle_node_minutes = 5    # back to zero this long after the task
+
+[multinode]              # --nodes 2, in every cloud
+nodes = 2
+
+[aws]
 regions = [
   "eu-west-2",       # London
   "eu-west-3",       # Paris
@@ -144,10 +176,6 @@ instance_type = "g5.xlarge"   # 1 x NVIDIA A10G
 
 iam_user = "yd-training-provisioner"         # the IAM user YellowDog launches instances as
 credential = "yd-training/yd-training-aws"   # where its access key is kept: keyring/credential
-
-[pool]
-max_nodes = 1            # the cost ceiling
-idle_node_minutes = 5    # back to zero this long after the task
 ```
 
 Then:
@@ -163,19 +191,26 @@ when AWS publishes a new AMI. It does four things:
 **1. An IAM user for YellowDog.** YellowDog launches and terminates instances as the
 user `yd-training-provisioner`, with the policy in `aws-policy.json`. The user can:
 
-- launch instances only if they are tagged `Project=yd-training`;
+- launch instances only if they are tagged `Project=yd-training`, are of the
+  configured `instance_type`, run in one of the configured regions, use an AMI that
+  Amazon publishes, and use the project's security group;
 - stop, start and terminate only instances with that tag;
-- add tags only while creating, or to resources that already have the tag, and never
+- add tags only while launching, or to resources that already have the tag, and never
   change the `Project` tag itself;
-- read EC2 and AWS's public AMI parameters.
+- create and delete placement groups, for multi-node runs;
+- read EC2.
 
-Every compute source sets that tag, so the user can't touch any other instance in your
-account. IAM is global, so this is the same whatever regions you use.
+`configure.py` fills the instance type and regions into the policy from
+`yd-training.toml`. Every compute source sets the tag, so the user can't touch any
+other instance in your account, and a leaked key can't launch other instance types
+or use other regions. The user has no `iam:PassRole`, so nodes can never be given an
+IAM role.
 
 **2. A YellowDog keyring.** An access key for that user is stored in the keyring
 `yd-training`. It goes from AWS to YellowDog in memory, and is never printed or saved
-to a file. If the keyring is new, its password is printed **once**: store it
-somewhere safe, because YellowDog can't show it again. `--rotate-key` replaces the
+to a file. If the keyring is new, its password is printed **once**: save it in
+a password manager, because YellowDog can't show it again. It isn't written to any
+file, and the notebook shows it in a way that isn't saved with the notebook. `--rotate-key` replaces the
 key, and deletes the old one.
 
 **3. The regions.** For each region, the AWS CLI reads:
@@ -185,11 +220,18 @@ key, and deletes the old one.
 - **the subnets**: those in zones that offer the instance type and have a route to the
   internet. A subnet behind an internet gateway gets a public IP; one behind a NAT
   gateway doesn't need one.
-- **the security group**: the VPC's default group. Nodes accept no inbound
-  connections, so it needs no rules.
+- **the security group**: `yd-training`, tagged `Project=yd-training`, which
+  `configure.py` creates in each VPC if it's missing. It has no inbound rules, so
+  nothing can connect to a node, and nodes share a network with nothing else in your
+  account. A VPC's default group would let nodes and any other member of that group
+  reach each other on every port.
 
-Nothing is created in AWS here. A region where something is missing is reported and
-skipped. This example found:
+For multi-node runs, `configure.py` also creates a second security group,
+`yd-training-multinode`. It admits traffic only from its own members, so the two
+nodes of a run can reach each other and nothing else can reach them.
+
+The security groups are the only things created in AWS here. A region where something
+is missing is reported and skipped. This example found:
 
 ```
 eu-west-2       ami-0aee6a5fa45204d7c  zones a, b
@@ -205,10 +247,13 @@ From these, it creates or updates YellowDog resources with the YellowDog CLI:
 |---|---|---|
 | Image family | `ubuntu-24-nvidia` | One image per region. YellowDog picks the image for the region a node starts in |
 | Compute source templates | `g5-xlarge-<zone>` | One per usable subnet: the region, zone, subnet, security group and instance type |
-| Compute requirement template | `g5-xlarge-multi-region` | All the sources, tried in order (YellowDog's *waterfall* strategy) |
+| Compute requirement template | `g5-xlarge-multi-region` | All the sources, tried in order (YellowDog's *waterfall* strategy), and the image family |
+| Compute source templates | `g5-xlarge-<zone>-compact` | For multi-node runs: the same subnets, each launching both nodes of a run at once in a new cluster placement group |
+| Compute requirement template | `yd-training-multinode-aws` | Those sources, tried in order, and the image family. Named by `multinode_template` in `[clouds.aws]`; `train.py --cloud aws --nodes 2` makes a pool from it for each run |
 
-**4. The worker pool.** The pool starts empty and starts a node only when a task is
-waiting:
+**4. The worker pool.** Its worker tag is `worker_tag` in `[clouds.aws]`, which is how
+`train.py --cloud aws` finds it. The pool starts empty and starts a node only when a
+task is waiting:
 
 | Setting | Value | Why |
 |---|---|---|
@@ -224,12 +269,46 @@ A pool copies its template and boot script when it is created. So each run of
 `configure.py` replaces the pool with a new one, which is how your changes take
 effect. A pool that is running a task is left alone. An empty pool costs nothing.
 
+### Or Google Cloud
+
+```bash
+python configure_gcp.py --dry-run   # checks the project, zones, machine type and image; changes nothing
+python configure_gcp.py             # safe to re-run
+```
+
+`configure_gcp.py` does for Google Cloud what `configure.py` does for AWS, from
+`[gcp]` in `yd-training.toml`. The nodes are `g2-standard-8` VMs (one NVIDIA L4 each,
+16 Gbps networking), in the zones listed there, tried in order.
+
+- **Name your project** in `[gcp]` as `project`, or as `GCP_PROJECT` in `.env`.
+  `configure_gcp.py` never uses gcloud's default project, so it can't make
+  resources in the wrong one.
+- **Sign in to gcloud** as someone who can manage service accounts, IAM and
+  firewall rules in that project.
+- **What it creates:**
+  1. **Service accounts:** one YellowDog provisions with, and one the nodes run as,
+     with no roles. The provisioning account has Compute Instance Admin, and can
+     attach only the node account to VMs.
+  2. **A keyring credential:** a key for the provisioning account, in the same
+     `yd-training` keyring as the AWS one. It is never printed or kept on disk.
+  3. **A firewall rule,** `yd-training-nodes`, that lets VMs running as the node
+     account reach each other, for multi-node runs.
+  4. **Two templates:** `g2-standard-8-us-central1` for single-node runs, and
+     `yd-training-multinode-gcp` (`multinode_template` in `[clouds.gcp]`), whose
+     sources ask for both nodes at once in a compact placement policy. The image
+     is named in each source.
+  5. **A worker pool** with tag `yd-training-gcp` (`worker_tag` in `[clouds.gcp]`),
+     the same scale-to-zero pool as on AWS, with the same `[pool]` settings.
+
 ## 3. Train
 
 ```bash
-python train.py --dry-run
-python train.py
+python train.py --cloud aws --dry-run
+python train.py --cloud aws        # or --cloud gcp: the same run, in Google Cloud
 ```
+
+`--cloud` is required, and there is no default: each run says where it goes. The
+choices are the entries under `[clouds]` in `yd-training.toml`.
 
 `train.py` reports progress until the run ends:
 
@@ -241,8 +320,9 @@ no worker yet. A scale-to-zero pool takes some minutes to start a node; ...
 log: https://huggingface.co/your-org/california-housing/blob/logs/logs/yd-training-20261123-141821.txt
 ```
 
-- **The task finds the pool through its worker tag**, `yd-training` by default.
-  `configure.py` and `train.py` must use the same tag (`YD_WORKER_TAG` in `.env`).
+- **The task finds the pool through its worker tag**, from `[clouds.<name>]`:
+  `yd-training-aws` or `yd-training-gcp`. The setup scripts give their pools the
+  same tags.
 - **The task's code travels inside the task**, as a compressed archive in its
   environment, so no object store is needed. A larger project would use a container
   image or task inputs instead.
@@ -263,7 +343,7 @@ log: https://huggingface.co/your-org/california-housing/blob/logs/logs/yd-traini
 ### A sweep: several runs at once
 
 ```bash
-python train.py --sweep '[{"learning-rate": 0.0003}, {"learning-rate": 0.003}, {"hidden-sizes": [128, 128]}]'
+python train.py --cloud aws --sweep '[{"learning-rate": 0.0003}, {"learning-rate": 0.003}, {"hidden-sizes": [128, 128]}]'
 ```
 
 A sweep submits one task per entry. Each task gets that entry's training settings on
@@ -276,12 +356,55 @@ top of the others, so `--epochs 60 --sweep ...` applies 60 epochs to all of them
 - **Parallel runs need more nodes.** Runs only go side by side if the pool may start
   more than one node:
   1. set `[pool] max_nodes` to the number of runs;
-  2. re-run `configure.py`.
+  2. re-run `configure.py` (or `configure_gcp.py`).
 
   Each node then starts wherever YellowDog finds capacity, which can mean different
   regions for different runs. With `max_nodes = 1` the runs queue on one node.
 - **Allowed settings:** `epochs`, `seed`, `patience`, `batch-size`, `learning-rate` and
   `hidden-sizes`.
+
+### Multi-node: one run on two GPUs, placed close together
+
+```bash
+python train.py --cloud aws --nodes 2    # two g5.xlarge in an AWS cluster placement group
+python train.py --cloud gcp --nodes 2    # two g2-standard-8 in a Google Cloud compact placement policy
+```
+
+One model, trained by PyTorch DDP on two nodes with one GPU each. Both nodes start in
+the same zone, placed close together in the cloud's network for low latency between
+them. It is still **one task**: YellowDog makes one node *main*, which gets the pool's
+only worker and runs the task, and the other *secondary*, with no worker, which the
+task drives over SSH. See [How the multi-node part works](#how-the-multi-node-part-works).
+
+- **Set up by the same scripts.** `configure.py` and `configure_gcp.py` make each
+  cloud's multi-node template, named by `multinode_template` in `[clouds.<name>]`.
+- **A pool for each run.** `train.py` starts a pool of two nodes from that template
+  for the run, and shuts it down when the run ends. If you stop following the run
+  (or pass `--no-wait`), the pool shuts itself down after 15 idle minutes. The
+  request is the same for both clouds; the template supplies the sources, the
+  placement and the image.
+- **All or nothing.** Each zone's compute source asks for both nodes in one request,
+  and gets both or neither. YellowDog tries the zones in order and never splits a run
+  across them.
+- **What the placement buys.** Before training, the task times all-reduces between
+  the nodes. The latency and bandwidth go in `metrics.json` and the model card, next
+  to a `ping` round trip in the log.
+- **Allowed settings:** the same as a single-node run. `--nodes 2` can't be combined
+  with `--sweep`, and needs `--device cuda` (the default).
+- **The notebook doesn't do multi-node runs.** Use `train.py` for them.
+
+The model is far too small to need two GPUs: this shows the mechanics, which are
+the same for a model that does.
+
+**What this looked like on AWS while writing this guide.**
+- **Capacity:** in one run, every zone in London, Paris, Frankfurt and Stockholm
+  refused a pair of `g5.xlarge`, so YellowDog moved on to N. Virginia. Both instances
+  started in `us-east-1a`, in one placement group. A later run found a pair in
+  Stockholm (`eu-north-1b`).
+- **Between the nodes:** ping round trips averaged 0.12 to 0.15 ms, all-reduce
+  latency was 113 to 255 µs, and bus bandwidth 8.9 Gbit/s. A `g5.xlarge` is rated
+  "up to 10 Gbps".
+- **The runs:** about 4 to 4½ minutes from submitting to finished, to a test RMSE of 0.527.
 
 ## 4. Use the model
 
@@ -341,7 +464,9 @@ publishes nothing, if any of these fail:
 `yd-training.ipynb` does the whole demo from your browser, with buttons: check, set up, train,
 see the results. It shows YellowDog searching the regions for a GPU, live, then uses the
 published model. The notebook runs on your laptop and needs no GPU. Instead of
-`configure.py` and `train.py`, you can use it from step 1 onwards.
+`configure.py` and `train.py`, you can use it from step 1 onwards. It is the AWS demo:
+it sets up AWS and trains with `--cloud aws`. It does single-node runs and sweeps; for
+multi-node runs, or Google Cloud, use `train.py`.
 
 ### Start JupyterLab
 
@@ -390,8 +515,8 @@ follows the run and prints the log link. `train.py --sweep` is the sweep:
 
 ```bash
 python configure.py
-python train.py
-python train.py --epochs 60 --sweep '[{"learning-rate": 0.0003}, {"hidden-sizes": [128, 128]}]'
+python train.py --cloud aws
+python train.py --cloud aws --epochs 60 --sweep '[{"learning-rate": 0.0003}, {"hidden-sizes": [128, 128]}]'
 ```
 
 **2. The notebook, headless.** `nbconvert` runs the notebook without a browser.
@@ -421,19 +546,21 @@ import os
 
 import configure
 import train
-from yd_common import NAMESPACE, WORKER_TAG, make_client  # also loads .env
+from yd_common import NAMESPACE, make_client  # also loads .env
 
 client = make_client()
 try:
     run_id = train.new_run_id()
     runs = train.plan_runs(run_id, {"epochs": 60}, sweep=[{"learning-rate": 0.0003}, {"learning-rate": 0.003}])
-    requirement, tasks = train.build_work_requirement(train.default_options(), run_id, runs, os.environ["HF_TOKEN"])
+    options = train.default_options(cloud="aws")      # or "gcp"
+    train.resolve_target(options, run_id)             # sets options.worker_tag from [clouds.aws]
+    requirement, tasks = train.build_work_requirement(options, run_id, runs, os.environ["HF_TOKEN"])
     requirement_id = train.submit(client, requirement, tasks)
 
     def report(_):
         # Where each run is, and the zones YellowDog has tried so far.
         print([(t["run"], t["status"], t["region"]) for t in train.task_states(client, requirement_id)])
-        print([s["source"] for s in configure.pool_sources(client, NAMESPACE, WORKER_TAG) if s["status"] != "NEW"])
+        print([s["source"] for s in configure.pool_sources(client, NAMESPACE, options.worker_tag) if s["status"] != "NEW"])
 
     status = train.follow(client, requirement_id, on_poll=report)  # 0 when every run completed
     for run in runs:
@@ -445,6 +572,7 @@ finally:
 | Function | What it does |
 |---|---|
 | `train.plan_runs(run_id, settings, sweep=None)` | One run on `main`, or one run per sweep entry, each on its own branch |
+| `train.resolve_target(options, run_id)` | Looks up `[clouds.<options.cloud>]` and sets `options.worker_tag` from it |
 | `train.build_work_requirement(options, name, runs, hf_token)` | The YellowDog work requirement and one task per run |
 | `train.submit(client, requirement, tasks)` | Copies the dataset to the Hub if needed, then submits. Returns the work requirement's ID |
 | `train.follow(client, id, on_poll=None)` | Waits until the work finishes. It calls `on_poll` on each poll, and returns 0 if every run completed |
@@ -494,21 +622,97 @@ provisioning strategies, such as splitting nodes evenly across the sources. A dy
 template is another option: it chooses sources by rules, such as price, instead of
 from a fixed list.
 
+## How switching clouds works
+
+The client, meaning `train.py`, `multinode.py` and the task itself, has no code for any
+one cloud. A cloud is an entry in `yd-training.toml` that names two things in
+YellowDog:
+
+```toml
+[clouds.aws]
+worker_tag = "yd-training-aws"                    # a standing, scale-to-zero worker pool
+multinode_template = "yd-training-multinode-aws"  # a compute requirement template
+
+[clouds.gcp]
+worker_tag = "yd-training-gcp"
+multinode_template = "yd-training-multinode-gcp"
+```
+
+- **Single-node runs** go to the pool with the cloud's worker tag. The task's run
+  specification names only that tag.
+- **Multi-node runs** get a pool from the cloud's template. The pool request is the
+  same for every cloud: the template has the compute sources, the placement and the
+  image.
+- **The task** finds out where it is from the instance metadata service (EC2 or
+  Compute Engine) and records it with the model. Nothing else on the node depends on
+  the cloud.
+
+Everything specific to a cloud lives in YellowDog: credentials, compute sources,
+images, and the templates and pools built from them. `configure.py` and
+`configure_gcp.py` are the cloud-specific half. Each reads its own section of
+`yd-training.toml`, sets up its cloud, and gives the YellowDog resources the names its
+entry says. The two clouds share a namespace and a keyring, and nothing else.
+
+**To add a cloud, or another AWS account, region set or GPU type,** add an entry
+under `[clouds]`. Then, by any means, make a pool with its worker tag and a template
+with its name: a setup script, the YellowDog CLI, or the portal. `train.py --cloud
+<name>` works straight away, because `--cloud` takes its choices from the file.
+
+## How the multi-node part works
+
+1. **The cluster.** Each zone gets a compute source that asks for both nodes with
+   `limit = 2` and `specifyMinimum`, so a zone provides both or neither:
+   - on AWS, `configure.py` sets `createClusterPlacementGroup` on one source per
+     subnet;
+   - on Google Cloud, `configure_gcp.py` sets `createCompactPlacementPolicy` on one
+     source per zone.
+
+   A waterfall template tries the zones in order.
+2. **Node types.** The run's pool (see `multinode.py`) types one node as `main` and the
+   other as `secondary`. It creates no workers by default.
+3. **Node actions.** When both nodes have registered (`STARTUP_NODES_ADDED`), their
+   YellowDog agents run node actions, as the `yd-agent` user:
+   - **the secondary** gets a host key and the run's public key, and starts an
+     `sshd` of its own on port 2222 that accepts only that key;
+   - **main** gets the private key, the secondary's host key, and both nodes'
+     private IPs, which YellowDog fills in as
+     `{{nodesByType.secondary.0.details.privateIpAddress}}`;
+   - then a last action creates **one worker on main**, so the task can start.
+4. **The task.** On main, `task/run_task.sh`:
+   1. copies the code to the secondary over SSH;
+   2. builds both nodes' environments at the same time;
+   3. downloads the dataset and copies it across;
+   4. starts `torchrun` on both nodes: main is rank 0, the secondary rank 1.
+
+   The secondary's output appears in main's log, marked `[secondary]`. Only main
+   evaluates and publishes; the secondary never has the Hugging Face token.
+5. **Between the nodes.** SSH, torchrun's rendezvous and NCCL run over the private
+   network between the two nodes. Nothing else can reach those ports:
+   - on AWS, the `yd-training-multinode` security group admits traffic only from its
+     own members;
+   - on Google Cloud, the `yd-training-nodes` firewall rule admits traffic only from
+     VMs running as the node service account, and only to them.
+
 ## What's in here
 
 ```
 setup.sh, setup.ps1  step 1: install Python 3.12, the AWS CLI, .venv and .env
-configure.py         step 2: AWS and YellowDog, from yd-training.toml; --teardown removes it all
-train.py             step 3: submits the training task (or a sweep) and follows it
+configure.py         step 2, AWS: AWS and YellowDog, from yd-training.toml's [aws]; --teardown removes it
+configure_gcp.py     step 2, Google Cloud: GCP and YellowDog, from [gcp]; --teardown removes it
+train.py             step 3: submits the training task (or a sweep, or --nodes 2) to --cloud, and follows it
+multinode.py         train.py --nodes 2: the run's pool, node types and node actions
 yd-training.ipynb    the whole demo in JupyterLab, with buttons and a live view of the region search
 yd_training_ui.py    the notebook's buttons and views
-yd-training.toml     the regions to try, in order, and the worker pool's settings
+yd-training.toml     [clouds.*]: what train.py uses in each cloud; [pool] and [multinode]: run
+                     settings; [aws] and [gcp]: what the setup scripts make
 aws-policy.json      what YellowDog may do in your AWS account
 worker-userdata.sh   node boot script: installs the YellowDog agent
-yd_common.py         settings from .env, and the YellowDog client
+yd_common.py         settings from .env and [clouds.*], and the YellowDog client
 task/                what runs on the node:
-  run_task.sh          installs uv, Python and PyTorch, trains, checks, pushes the log
-  train_model.py       load the data, train, evaluate, export, publish
+  run_task.sh          installs uv, Python and PyTorch, trains, checks, pushes the log;
+                       multi-node: drives the secondary over SSH, torchrun on both
+  requirements.txt     the node's Python packages; requirements.lock pins them all, with hashes
+  train_model.py       load the data, train (with DDP under torchrun), evaluate, export, publish
   dataset.py           loads the dataset from the copy below, checked against scikit-learn's checksum
   onnx_export.py       the ONNX export, and the checks that gate publishing
   tabular_model.py     the model, and saving and loading it
@@ -520,7 +724,8 @@ tests/               the scripts against stubs; no accounts needed
 ## If no node starts
 
 - **Worker tag:** the task and the pool must use exactly the same tag, in the same
-  namespace.
+  namespace. Both come from `[clouds.<name>]`: re-run that cloud's setup script after
+  changing it.
 - **Namespace limit:** a YellowDog namespace policy's `autoscalingMaxNodes` caps
   scaling, and a value of 0 blocks it.
 - **Capacity or quota:** the worker pool's compute requirement in the YellowDog portal
@@ -530,6 +735,16 @@ tests/               the scripts against stubs; no accounts needed
   prints the link.
 - **The node starts but never registers:** it couldn't install the agent. Check that the
   subnet really reaches the internet. The node's system log is in the EC2 console.
+- **Multi-node runs:**
+  - **No pair of nodes starts.** Zones often have room for one GPU instance but not
+    two in one placement group. The run's compute requirement shows each zone's
+    reason. Add regions or zones, or try again later.
+  - **Both nodes start but the task never does.** The worker on main is only created
+    once the node actions have linked the nodes. A failed action shows on the node in
+    the portal, under the run's worker pool, with its output.
+  - **The task fails at "SSH to the secondary".** Check that the nodes share the
+    security group (AWS) or firewall rule (Google Cloud) that admits traffic between
+    them.
 
 ## Cleaning up
 
@@ -542,12 +757,25 @@ python configure.py --teardown
 
 This removes:
 
-- the worker pool;
-- the YellowDog templates and image family;
-- the keyring;
+- the worker pool, and any multi-node run's pool still running;
+- the YellowDog templates and image family, including the multi-node ones;
+- the `yd-training` and `yd-training-multinode` security groups (if a node is still
+  shutting down, run it again a few minutes later);
+- the AWS credential, and the keyring if no other cloud's credential is in it;
 - the IAM user and its access key.
 
-Your VPCs and the Hugging Face repository are not touched.
+Your VPCs and the Hugging Face repository are not touched. Placement groups need no
+clean-up: YellowDog deletes each one when its instances end.
+
+To remove what `configure_gcp.py` made, run:
+
+```bash
+python configure_gcp.py --teardown
+```
+
+That removes the worker pools, the templates and compute sources, the firewall
+rule, the credential (and the keyring, if the AWS one isn't in it) and both service
+accounts.
 
 ## Security notes
 
@@ -556,6 +784,39 @@ Your VPCs and the Hugging Face repository are not touched.
   - Use a fine-grained token with write access to the one repository, and rotate it.
   - A production setup should have the node fetch the token from a secret store.
   - Anything that only serves the model needs just a read token.
+- **What the node installs is pinned, mostly with checksums.** It runs as root on a
+  fresh instance, so:
+  - uv is downloaded from its GitHub release and checked against its SHA-256;
+  - every Python package, including each package's own dependencies, is installed from
+    `task/requirements.lock` with `--require-hashes`, so a changed package fails the
+    run. After editing `task/requirements.txt`, regenerate the lock with the command
+    at its top;
+  - PyTorch is pinned by version, from PyTorch's own index over HTTPS, but without a
+    hash: its CUDA builds and dependencies differ from node to node;
+  - the YellowDog agent installer is always the latest from YellowDog's GitHub, so
+    agent fixes reach new nodes. For production, pin it to a commit, or build an AMI
+    with the agent already installed.
+- **Multi-node runs: SSH between the two nodes only.**
+  - `train.py` makes a fresh ed25519 key pair for each run, plus a host key for the
+    secondary.
+  - They reach the nodes through the pool's node actions, so they are stored with the
+    pool in YellowDog, like `HF_TOKEN` is with the task. They only open the
+    secondary's port 2222, which only the other node can reach, and they end with the
+    pool.
+  - So that the secondary's sshd will accept key logins, boot gives `yd-agent` a shell
+    and an unlocked account with no password.
+  - On AWS, the multi-node security group admits nothing from outside the run's
+    nodes, even though the nodes may have public IPs.
+  - On Google Cloud's `default` network, Google's own `default-allow-ssh` rule leaves
+    port 22 open to the internet on every VM with a public IP. Use a network without
+    it, or set `public_ip = false` with Cloud NAT, for anything beyond a demo.
+- **Placement groups in the AWS policy** aren't limited by tag: the provisioner can
+  create and delete any placement group in the account. A placement group holds no
+  data, and one that instances are using can't be deleted.
+- **The GCP provisioning account** has Compute Instance Admin on the project and can
+  attach only the node account to VMs. The node account has no roles.
+- **Set a budget.** An AWS Budgets alert, or a Google Cloud budget, catches unexpected
+  spend, whatever its cause.
 
 ## Licence
 

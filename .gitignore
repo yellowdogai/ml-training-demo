@@ -7,6 +7,7 @@ model-output/
 .env
 .idea/
 yellowdog-resources.json
+yellowdog-resources-gcp.json
 .ipynb_checkpoints/
 yd-training-run.ipynb
 yd-training-report.html

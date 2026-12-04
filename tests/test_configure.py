@@ -28,6 +28,7 @@ CONFIG = {
     "instance_type": "g5.xlarge",
     "ami_parameter": "/aws/service/x",
     "vpc": "demo",
+    "regions": ["eu-west-2", "us-east-1"],
 }
 
 
@@ -55,7 +56,7 @@ def fake_aws(*args, region=None):
     if command == ("ec2", "describe-subnets"):
         return {"Subnets": [{"SubnetId": f"subnet-{z}", "AvailabilityZone": f"{region}{z}"} for z in "dcba"]}
     if command == ("ec2", "describe-security-groups"):
-        return {"SecurityGroups": [{"GroupId": "sg-default"}]}
+        return {"SecurityGroups": [{"GroupId": "sg-project", "Tags": [{"Key": "Project", "Value": "yd-training"}]}]}
     raise AssertionError(f"unexpected aws call {args}")
 
 
@@ -70,7 +71,30 @@ class SetupRegionsTest(unittest.TestCase):
         self.assertEqual(
             [(s.id, s.public) for s in region.subnets], [("subnet-a", True), ("subnet-b", False)]
         )
-        self.assertEqual((region.ami, region.vpc, region.security_group), ("ami-eu-west-2", "vpc-1", "sg-default"))
+        self.assertEqual((region.ami, region.vpc, region.security_group), ("ami-eu-west-2", "vpc-1", "sg-project"))
+
+    def test_uses_only_the_project_security_group(self):
+        def groups(found):
+            def fake(*args, region=None):
+                return {"SecurityGroups": found} if args[:2] == ("ec2", "describe-security-groups") else fake_aws(*args, region=region)
+            return fake
+
+        with mock.patch.object(configure, "aws", side_effect=groups([])):
+            self.assertEqual(configure.find_security_group("eu-west-2", "vpc-1"), "")
+        with mock.patch.object(configure, "aws", side_effect=groups([{"GroupId": "sg-other", "Tags": []}])):
+            with self.assertRaisesRegex(LookupError, "isn't tagged"):
+                configure.find_security_group("eu-west-2", "vpc-1")
+
+    def test_policy_allows_only_the_configured_type_and_regions(self):
+        with mock.patch.object(configure, "account_id", return_value="123456789012"):
+            policy = json.loads(configure.render_policy(CONFIG))
+            launch = policy["Statement"][0]["Condition"]["StringEquals"]
+            self.assertEqual(launch["ec2:InstanceType"], CONFIG["instance_type"])
+            self.assertEqual(launch["aws:RequestedRegion"], CONFIG["regions"])
+            self.assertNotIn("ACCOUNT_ID", json.dumps(policy))
+            self.assertFalse(any("Fleet" in json.dumps(st) for st in policy["Statement"]))
+            with self.assertRaisesRegex(SystemExit, "over IAM's"):
+                configure.render_policy({**CONFIG, "regions": [f"xx-test-{n}" for n in range(60)]})
 
     def test_a_region_without_the_vpc_is_skipped_not_fatal(self):
         region = self.discover("us-east-1", vpc="missing")
@@ -101,7 +125,7 @@ class SetupRegionsTest(unittest.TestCase):
 
 class WorkerPoolTest(unittest.TestCase):
     def request(self, config=None):
-        return configure.build_pool_request(config or {}, "ns", "tag", "ydid:crt:1", "ydid:imgfam:1", "pool-1")
+        return configure.build_pool_request(config or {}, "ns", "tag", "ydid:crt:1", "pool-1")
 
     def test_sends_a_pool_that_can_sit_at_zero(self):
         # Caught at the HTTP adapter: the JSON the real SDK sends. 0 and False are falsy;
@@ -127,9 +151,11 @@ class WorkerPoolTest(unittest.TestCase):
         self.assertEqual(properties["idlePoolShutdown"], {"enabled": False})
         self.assertEqual(properties["idleNodeShutdown"], {"enabled": True, "timeout": "PT5M"})
         self.assertEqual(properties["workerTag"], "tag")
+        # Nothing cloud-specific: the template names the image.
+        self.assertNotIn("imagesId", body["requirementTemplateUsage"])
 
     def test_pool_settings_come_from_config(self):
-        _, properties = self.request({"pool": {"max_nodes": 3, "idle_node_minutes": 2}})
+        _, properties = self.request({"max_nodes": 3, "idle_node_minutes": 2})
         self.assertEqual(properties.maxNodes, 3)
         self.assertEqual(properties.idleNodeShutdown.timeout.total_seconds(), 120)
 
@@ -141,7 +167,7 @@ class WorkerPoolTest(unittest.TestCase):
         client.worker_pool_client.get_worker_pool_by_id.return_value = SimpleNamespace(
             properties=SimpleNamespace(workerTag="tag"))
         with mock.patch("builtins.print"):
-            configure.replace_pool(client, {"instance_type": "g5.xlarge"}, "ns", "tag")
+            configure.replace_pool(client, {}, "ns", "tag", "a-template")
         client.worker_pool_client.provision_worker_pool.assert_not_called()
         client.worker_pool_client.shutdown_worker_pool_by_id.assert_not_called()
 
@@ -153,8 +179,8 @@ class WorkerPoolTest(unittest.TestCase):
         client.worker_pool_client.get_worker_pool_by_id.return_value = SimpleNamespace(
             properties=SimpleNamespace(workerTag="tag"))
         with mock.patch("builtins.print"):
-            configure.replace_pool(client, {"instance_type": "g5.xlarge"}, "ns", "tag")
-        client.compute_client.get_compute_requirement_template_by_name.assert_called_once_with("ns", "g5-xlarge-multi-region")
+            configure.replace_pool(client, {}, "ns", "tag", "a-template")
+        client.compute_client.get_compute_requirement_template_by_name.assert_called_once_with("ns", "a-template")
         client.worker_pool_client.provision_worker_pool.assert_called_once()
         client.worker_pool_client.shutdown_worker_pool_by_id.assert_called_once_with("ydid:wrkrpool:1")
 
@@ -169,8 +195,12 @@ class PolicyTest(unittest.TestCase):
     def test_instances_are_only_launched_and_managed_with_the_project_tag(self):
         policy = json.loads(configure.POLICY.read_text(encoding="utf-8"))
         statements = {s["Sid"]: s for s in policy["Statement"]}
-        launch = statements["LaunchOnlyTaggedInstances"]
-        self.assertEqual(launch["Condition"], {"StringEquals": {"aws:RequestTag/Project": "yd-training"}})
+        launch = statements["LaunchOnlyTaggedInstancesOfOneTypeInTheRegionsListed"]
+        self.assertEqual(launch["Condition"], {"StringEquals": {
+            "aws:RequestTag/Project": "yd-training", "ec2:InstanceType": "INSTANCE_TYPE", "aws:RequestedRegion": ["REGIONS"]}})
+        self.assertEqual(statements["OnlyAmazonImages"]["Condition"], {"StringEquals": {"ec2:Owner": "amazon"}})
+        self.assertEqual(statements["OnlyTheProjectSecurityGroup"]["Condition"],
+                         {"StringEquals": {"aws:ResourceTag/Project": "yd-training"}})
         manage = statements["ManageOnlyTaggedInstances"]
         self.assertIn("ec2:TerminateInstances", manage["Action"])
         self.assertEqual(manage["Condition"], {"StringEquals": {"aws:ResourceTag/Project": "yd-training"}})
@@ -181,8 +211,9 @@ class PolicyTest(unittest.TestCase):
             if action == "ec2:RunInstances":
                 continue  # allowed unconditioned only on images, subnets and the like, checked below
             self.assertNotIn(action, unconditioned)
-        # Everything a launch uses (images, subnets, volumes...) except the instance itself.
-        self.assertTrue(statements["WhatALaunchUses"]["NotResource"].endswith(":instance/*"))
+        # The rest of a launch (subnets, volumes...): not instances, images or security groups.
+        rest = statements["TheRestOfALaunch"]["NotResource"]
+        self.assertEqual([r.rsplit(":", 1)[1] for r in rest], ["instance/*", "image/*", "security-group/*"])
 
 
 if __name__ == "__main__":

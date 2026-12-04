@@ -13,7 +13,9 @@ import time
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from huggingface_hub import HfApi, get_token
+from torch.nn.parallel import DistributedDataParallel
 from sklearn.model_selection import train_test_split
 
 from onnx_export import ONNX_FILE, export_onnx, onnx_config, predict_onnx, verify_onnx
@@ -40,6 +42,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-id", default="local", help="Recorded in the metrics and the commit message.")
     parser.add_argument("--output-dir", type=Path, default=Path("model-output"))
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--archive", type=Path, help="The dataset archive, if already here; else the checkout's or the Hub's.")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--patience", type=int, default=15, help="Stop after this many epochs with no improvement.")
     parser.add_argument("--batch-size", type=int, default=256)
@@ -62,34 +65,100 @@ def r2(prediction: torch.Tensor, target: torch.Tensor) -> float:
     return (1 - residual / total).item()
 
 
+def distributed(device: torch.device) -> tuple[int, int]:
+    """(rank, world size). torchrun sets WORLD_SIZE; without it this is one process, as before.
+
+    NCCL between GPUs; gloo on CPU, which is only for trying this out on one machine.
+    """
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world > 1 and not dist.is_initialized():
+        if device.type == "cuda":
+            dist.init_process_group("nccl", device_id=device)
+        else:
+            dist.init_process_group("gloo")
+    return (dist.get_rank(), world) if world > 1 else (0, 1)
+
+
+def synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def interconnect(device: torch.device, world: int) -> dict | None:
+    """Time all-reduces between the nodes: the latency and bandwidth the placement buys."""
+    if world == 1:
+        return None
+    result = {"world_size": world, "backend": dist.get_backend()}
+    for label, size in (("latency_us", 4), ("bus_bandwidth_gbps", 256 * 2**20)):
+        tensor = torch.ones(size // 4, dtype=torch.float32, device=device)
+        repeats = 50 if size < 2**20 else 10
+        for _ in range(5):  # warm up: NCCL builds its rings on first use
+            dist.all_reduce(tensor)
+        synchronize(device)
+        started = time.perf_counter()
+        for _ in range(repeats):
+            dist.all_reduce(tensor)
+        synchronize(device)
+        seconds = (time.perf_counter() - started) / repeats
+        if label == "latency_us":
+            result[label] = round(seconds * 1e6, 1)
+        else:
+            # NCCL's "bus bandwidth" for all-reduce: comparable whatever the world size.
+            result[label] = round(size * 2 * (world - 1) / world / seconds * 8 / 1e9, 2)
+    return result
+
+
 def train(args: argparse.Namespace, x_train, y_train, x_val, y_val) -> tuple[TabularRegressor, int]:
+    rank, world = distributed(x_train.device)
     model = TabularRegressor(x_train.shape[1], args.hidden_sizes).to(x_train.device)
     model.x_mean.copy_(x_train.mean(dim=0))
     model.x_std.copy_(x_train.std(dim=0))
     model.y_mean.fill_(y_train.mean())
     model.y_std.fill_(y_train.std())
+    # Every rank seeded the same, so starts from the same weights; DDP keeps them in step
+    # by averaging gradients across nodes after each backward pass.
+    trained = DistributedDataParallel(model) if world > 1 else model
 
-    optimiser = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
+    if world == 1:
+        scaled_output = model.forward_scaled
+    else:
+        # DDP only synchronises gradients for calls through forward(), so unscale its output.
+        def scaled_output(x):
+            return (trained(x) - model.y_mean) / model.y_std
+
+    optimiser = torch.optim.Adam(trained.parameters(), lr=args.learning_rate)
     scaled_target = (y_train - model.y_mean) / model.y_std
 
     best_rmse, best_state, best_epoch = float("inf"), None, 0
     for epoch in range(1, args.epochs + 1):
-        model.train()
+        trained.train()
+        # Every rank shuffles alike, having been seeded alike, and takes its own share of
+        # each batch: a step still learns from batch_size rows in all.
         for batch in torch.randperm(len(x_train), device=x_train.device).split(args.batch_size):
+            if len(batch) < world:
+                continue  # a last batch too small to share; every rank skips it alike
+            batch = batch[rank::world]
             optimiser.zero_grad()
-            loss = torch.nn.functional.mse_loss(model.forward_scaled(x_train[batch]), scaled_target[batch])
+            loss = torch.nn.functional.mse_loss(scaled_output(x_train[batch]), scaled_target[batch])
             loss.backward()
             optimiser.step()
 
         model.eval()
         with torch.no_grad():
             val_rmse = rmse(model(x_val), y_val)
-        print(f"epoch {epoch:3d}  val_rmse {val_rmse:.4f}", flush=True)
+        if world > 1:
+            # Rank 0 decides when to stop, so every rank stops on the same epoch.
+            decided = torch.tensor([val_rmse], device=x_train.device)
+            dist.broadcast(decided, 0)
+            val_rmse = decided.item()
+        if rank == 0:
+            print(f"epoch {epoch:3d}  val_rmse {val_rmse:.4f}", flush=True)
 
         if val_rmse < best_rmse:
             best_rmse, best_state, best_epoch = val_rmse, copy.deepcopy(model.state_dict()), epoch
         elif epoch - best_epoch >= args.patience:
-            print(f"no improvement for {args.patience} epochs, stopping", flush=True)
+            if rank == 0:
+                print(f"no improvement for {args.patience} epochs, stopping", flush=True)
             break
 
     model.load_state_dict(best_state)
@@ -203,8 +272,9 @@ def publish(args: argparse.Namespace) -> None:
 
 
 def node_location() -> dict | None:
-    """Where the task ran, from the variables run_task.sh sets from EC2 instance metadata."""
+    """Where the task ran, from the variables run_task.sh sets from the cloud's instance metadata."""
     location = {
+        "cloud": os.environ.get("NODE_CLOUD"),
         "region": os.environ.get("NODE_REGION"),
         "availability_zone": os.environ.get("NODE_ZONE"),
         "instance_type": os.environ.get("NODE_INSTANCE_TYPE"),
@@ -215,6 +285,9 @@ def node_location() -> dict | None:
 def trained_on(metrics: dict) -> str:
     device = metrics.get("gpu_name") or "CPU"
     node = metrics.get("node")
+    nodes = (metrics.get("interconnect") or {}).get("world_size", 1)
+    if nodes > 1:
+        device = f"{nodes} nodes with one {device} each"
     if node and node.get("availability_zone"):
         return f"{device}, {node.get('instance_type') or 'an instance'} in {node['availability_zone']}"
     return device
@@ -230,13 +303,19 @@ def main() -> int:
         return 3
 
     torch.manual_seed(args.seed)
-    device = torch.device(args.device)
+    device = torch.device(args.device, int(os.environ.get("LOCAL_RANK", "0"))) if args.device == "cuda" else torch.device("cpu")
+    rank, world = distributed(device)
+    # Only rank 0 reports, evaluates and publishes; the others only train.
+    say = print if rank == 0 else (lambda *a, **k: None)
     gpu_name = torch.cuda.get_device_name(device) if args.device == "cuda" else None
-    print(f"training on {gpu_name or 'CPU'} with torch {torch.__version__}", flush=True)
+    say(f"training on {gpu_name or 'CPU'} with torch {torch.__version__}" + (f", rank 0 of {world}" if world > 1 else ""), flush=True)
+    links = interconnect(device, world)
+    if links:
+        say(f"interconnect: all-reduce latency {links['latency_us']} us, bus bandwidth {links['bus_bandwidth_gbps']} Gbit/s", flush=True)
 
     # The repository's copy of the dataset, via the Hub on a node: no download from figshare.
-    dataset = load_california_housing(args.data_dir, find_archive(args.hf_repo))
-    print(f"downloaded {dataset.data.shape[0]} rows, {dataset.data.shape[1]} features", flush=True)
+    dataset = load_california_housing(args.data_dir, args.archive or find_archive(args.hf_repo))
+    say(f"downloaded {dataset.data.shape[0]} rows, {dataset.data.shape[1]} features", flush=True)
 
     x_rest, x_test, y_rest, y_test = train_test_split(
         dataset.data, dataset.target, test_size=0.1, random_state=args.seed
@@ -249,6 +328,10 @@ def main() -> int:
     started = time.monotonic()
     model, best_epoch = train(args, x_train, y_train, x_val, y_val)
     train_seconds = time.monotonic() - started
+    if world > 1:
+        dist.destroy_process_group()
+        if rank != 0:
+            return 0
 
     with torch.no_grad():
         prediction = model(x_test)
@@ -258,6 +341,7 @@ def main() -> int:
         "device": args.device,
         "gpu_name": gpu_name,
         "node": node_location(),
+        "interconnect": links,
         "peak_gpu_memory_mb": round(torch.cuda.max_memory_allocated(device) / 2**20, 1) if gpu_name else None,
         "torch_version": torch.__version__,
         "best_epoch": best_epoch,

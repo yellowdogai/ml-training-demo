@@ -12,11 +12,11 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import json  # noqa: E402
+from html import escape  # values from AWS, YellowDog and Hugging Face go into HTML escaped
 import shutil
 import subprocess
 import sys
 import time
-import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as CallTimeout
 from pathlib import Path
@@ -29,7 +29,7 @@ from IPython.display import HTML, Markdown, display
 
 import configure
 import train
-from yd_common import NAMESPACE, WORKER_TAG, make_client  # also loads .env
+from yd_common import NAMESPACE, cloud, make_client  # also loads .env
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "task"))
@@ -61,10 +61,17 @@ _state = {"run": None, "runs": [], "plan": None}
 _calls = ThreadPoolExecutor(max_workers=4)
 
 
+# The notebook is the AWS demo: its set-up step runs configure.py. train.py --cloud gcp
+# is the same with Google Cloud.
+CLOUD = "aws"
+# Where single-node runs go: the pool configure.py makes, as [clouds.aws] names it.
+WORKER_TAG = cloud(CLOUD)["worker_tag"]
+
+
 # --- Small helpers --------------------------------------------------------------------
 
 def _config() -> dict:
-    return tomllib.loads(configure.CONFIG.read_text(encoding="utf-8"))
+    return configure.load_config()
 
 
 def _box(kind: str, title: str, body: str = "") -> HTML:
@@ -134,10 +141,35 @@ def _run_shown(handler, clicked, button, retry_label):
     try:
         handler(clicked)
     except Exception as error:
-        display(_box("bad", "That didn't work:", f"{type(error).__name__}: {error}"))
+        display(_box("bad", "That didn't work:", escape(f"{type(error).__name__}: {error}")))
         button.disabled, button.description = False, retry_label
         if AUTO:
             raise
+
+
+def _show_password(password: str) -> None:
+    """Show a new keyring's password once, without it being saved in the notebook file.
+
+    A widget's value isn't written to the .ipynb (unless widget state saving is turned
+    on), unlike ordinary output, and the button clears it. A headless run prints it to
+    the terminal that started it instead, because nbconvert saves widget state.
+    """
+    if AUTO:
+        sys.__stderr__.write(f"\nNew keyring password, which YellowDog can't show again. Save it now:\n  {password}\n\n")
+        sys.__stderr__.flush()
+        display(_box("warn", "A new keyring password was printed in the terminal that ran this notebook.",
+                     "Save it in a password manager: YellowDog can't show it again."))
+        return
+    shown = widgets.HTML(_box("warn", "Save this keyring password in a password manager now. YellowDog can't show it again:",
+                              f"<code style='font-size:15px'>{escape(password)}</code>").data)
+    hide = _button("I've saved it: hide it", style="warning", width="240px")
+
+    def clear(_):
+        shown.value = _box("ok", "Password hidden.").data
+        hide.close()
+
+    hide.on_click(clear)
+    display(shown, hide)
 
 
 def _click_if_auto(handler, button: widgets.Button) -> None:
@@ -177,7 +209,7 @@ def _checks() -> list[tuple[bool, str, str]]:
             client.keyring_client.find_all_keyrings()
             results.append((True, f"YellowDog key works (namespace {NAMESPACE})", ""))
         except Exception as error:  # the SDK raises its own types
-            results.append((False, "YellowDog key works", f"YellowDog refused the key: {str(error)[:200]}"))
+            results.append((False, "YellowDog key works", f"YellowDog refused the key: {escape(str(error)[:200])}"))
         finally:
             client.close()
 
@@ -187,10 +219,10 @@ def _checks() -> list[tuple[bool, str, str]]:
 
             who = HfApi().whoami()
             role = who.get("auth", {}).get("accessToken", {}).get("role", "")
-            results.append((role in ("write", "fineGrained"), f"Hugging Face token works ({who['name']}, {role or 'unknown'} access)",
+            results.append((role in ("write", "fineGrained"), f"Hugging Face token works ({escape(who['name'])}, {escape(role or 'unknown')} access)",
                             "The token needs write access to publish the model."))
         except Exception as error:
-            results.append((False, "Hugging Face token works", f"Hugging Face refused the token: {str(error)[:200]}"))
+            results.append((False, "Hugging Face token works", f"Hugging Face refused the token: {escape(str(error)[:200])}"))
     return results
 
 
@@ -236,8 +268,11 @@ def set_up() -> None:
     keyring, _, credential = config["credential"].partition("/")
     n_sources = sum(len(r.subnets) for r in regions)
     plan = [
-        f"AWS: the IAM user <b>{config['iam_user']}</b>, which may only launch, stop and terminate instances "
-        f"tagged Project=yd-training (aws-policy.json).",
+        f"AWS: the IAM user <b>{config['iam_user']}</b>, which may only launch {config['instance_type']} instances "
+        f"tagged Project=yd-training in these regions, and stop or terminate only those (aws-policy.json).",
+        f"AWS: a security group <b>{configure.SECURITY_GROUP}</b> with no inbound rules in each region's VPC, "
+        f"so nodes share a network with nothing else (already there in "
+        f"{sum(1 for r in regions if r.security_group)} of {len(regions)}).",
         f"YellowDog: its access key in the keyring <b>{keyring}</b>, an image family, "
         f"<b>{n_sources}</b> compute sources in <b>{len(regions)}</b> regions, and the template "
         f"<b>{configure.template_name(config)}</b>, in namespace <b>{NAMESPACE}</b>.",
@@ -282,22 +317,23 @@ def set_up() -> None:
             client = make_client()
             try:
                 print("1. AWS IAM user")
-                configure.ensure_iam_user(config["iam_user"])
+                configure.ensure_iam_user(config["iam_user"], config)
                 print("2. YellowDog keyring")
                 password = configure.ensure_credential(client, config["iam_user"], keyring, credential, False)
                 if password:
-                    display(_box("warn", "Save this keyring password now. It won't be shown again:",
-                                 f"<code style='font-size:15px'>{password}</code>"))
-                print("3. YellowDog templates")
-                configure.RESOURCES.write_text(json.dumps(configure.build_resources(regions, config, NAMESPACE), indent=2) + "\n",
+                    _show_password(password)
+                print("3. Security groups and YellowDog templates")
+                # As configure.py does: the multi-node template and its security group too.
+                configure.ensure_security_groups(regions, multinode=True)
+                configure.RESOURCES.write_text(json.dumps(configure.all_resources(regions, config, NAMESPACE), indent=2) + "\n",
                                                encoding="utf-8")
                 configure.yd_cli("resource", "create", "--namespace", NAMESPACE, str(configure.RESOURCES))
                 print("4. Worker pool")
-                configure.replace_pool(client, config, NAMESPACE, WORKER_TAG)
+                configure.replace_pool(client, config["pool"], NAMESPACE, WORKER_TAG, configure.template_name(config))
                 display(_box("ok", "Configured.", "Go on to step 3."))
                 button.description = "Applied"
             except (Exception, SystemExit) as error:
-                display(_box("bad", "Configuration failed:", str(error)))
+                display(_box("bad", "Configuration failed:", escape(str(error))))
                 button.disabled, button.description = False, "Try again"
                 if AUTO:
                     raise
@@ -345,8 +381,8 @@ def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML)
             where = ""
             if not tasks.empty and (tasks["region"] != "").any():
                 running = tasks[tasks["region"] != ""].iloc[0]
-                where = f" on a node in <b>{running['source'].removeprefix('g5-xlarge-')}</b>"
-            header.value = (f"<b>{requirement.name}</b>: <b>{status}</b>{where} "
+                where = f" on a node in <b>{escape(running['source'].removeprefix('g5-xlarge-'))}</b>"
+            header.value = (f"<b>{escape(requirement.name)}</b>: <b>{escape(status)}</b>{where} "
                             f"<span style='color:#666'>({minutes:.1f} min, updated {time.strftime('%H:%M:%S')})</span>")
             with view:
                 view.clear_output(wait=True)
@@ -369,7 +405,7 @@ def _start(runs: list, button: widgets.Button, done_label: str) -> bool:
     header, view, outcome = widgets.HTML(), widgets.Output(), widgets.Output()
     display(header, view, outcome)
     name = runs[0].run_id.rsplit("-", 1)[0] if len(runs) > 1 else runs[0].run_id
-    options = train.default_options()
+    options = train.default_options(cloud=CLOUD, worker_tag=WORKER_TAG)
     requirement, tasks = train.build_work_requirement(options, name, runs, os.environ["HF_TOKEN"])
     client = make_client()
     try:
@@ -389,11 +425,11 @@ def _start(runs: list, button: widgets.Button, done_label: str) -> bool:
             state = states.get(run.run_id, {})
             link = run.log_url(options.hf_repo)
             if state.get("status") == "COMPLETED":
-                display(_box("ok", f"{run.run_id} finished, trained in {state.get('region')}.",
+                display(_box("ok", escape(f"{run.run_id} finished, trained in {state.get('region')}."),
                              f'<a href="{link}" target="_blank">Full log</a>'))
             else:
-                display(_box("bad", f"{run.run_id} ended {state.get('status', status)}.",
-                             "; ".join(state.get("errors", [])) + f'<br><a href="{link}" target="_blank">Full log</a>'))
+                display(_box("bad", escape(f"{run.run_id} ended {state.get('status', status)}."),
+                             escape("; ".join(state.get("errors", []))) + f'<br><a href="{link}" target="_blank">Full log</a>'))
                 try:
                     print(_log_tail(run.run_id))
                 except Exception:
@@ -447,12 +483,12 @@ def results() -> None:
     metrics = _hub_json("metrics.json", revision)
     if run and metrics.get("run_id") != run.run_id:
         display(_box("warn", "This notebook's run didn't publish a model,",
-                     f"so this shows the latest one on main ({metrics.get('run_id')})."))
+                     f"so this shows the latest one on main ({escape(str(metrics.get('run_id')))})."))
     node = metrics.get("node") or {}
     display(HTML(
         "<div style='display:flex;gap:12px;flex-wrap:wrap'>" + "".join(
             f"<div style='border:1px solid #ddd;border-radius:6px;padding:10px 16px;min-width:140px'>"
-            f"<div style='color:#666;font-size:12px'>{label}</div><div style='font-size:20px'><b>{value}</b></div></div>"
+            f"<div style='color:#666;font-size:12px'>{label}</div><div style='font-size:20px'><b>{escape(str(value))}</b></div></div>"
             for label, value in (
                 ("Test RMSE", f"{metrics['test_rmse']:.3f}"),
                 ("Baseline (always the mean)", f"{metrics['baseline_test_rmse']:.3f}"),
@@ -461,9 +497,9 @@ def results() -> None:
                 ("GPU", metrics.get("gpu_name") or "CPU"),
                 ("Training time", f"{metrics['train_seconds']} s"),
             )) + "</div>"))
-    display(Markdown(f"Run `{metrics['run_id']}`, published at "
-                     f"[huggingface.co/{repo}](https://huggingface.co/{repo}/tree/{revision}). "
-                     "RMSE is in &#36;100,000s: lower is better."))
+    display(HTML(f"<p>Run <code>{escape(str(metrics['run_id']))}</code>, published at "
+                 f'<a href="https://huggingface.co/{repo}/tree/{revision}" target="_blank">huggingface.co/{repo}</a>. '
+                 "RMSE is in &#36;100,000s: lower is better.</p>"))
 
     # Score the held-out test rows with the published ONNX file alone, as a server would.
     data = load_california_housing(HERE / "data", REPO_COPY)
@@ -597,7 +633,7 @@ def clean_up() -> None:
                 display(_box("ok", "Removed."))
                 button.description = "Removed"
             except (Exception, SystemExit) as error:
-                display(_box("bad", "Clean up failed:", str(error)))
+                display(_box("bad", "Clean up failed:", escape(str(error))))
                 button.disabled, button.description = False, "Try again"
             finally:
                 client.close()

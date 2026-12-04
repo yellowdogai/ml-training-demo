@@ -1,18 +1,31 @@
 """Train on a cloud GPU with YellowDog and publish to Hugging Face: submit the task and follow it.
 
 The task downloads the data, trains on a GPU and publishes the model to Hugging
-Face. It runs on the worker pool configure.py made, which it finds by worker tag.
+Face. --cloud says where, and is always required:
 
-  train.py
-  train.py --epochs 60 --seed 7
-  train.py --sweep '[{"learning-rate": 0.003}, {"hidden-sizes": [128, 128]}, {}]'
-  train.py --dry-run
+  train.py --cloud aws
+  train.py --cloud gcp --epochs 60 --seed 7
+  train.py --cloud aws --sweep '[{"learning-rate": 0.003}, {"hidden-sizes": [128, 128]}, {}]'
+  train.py --cloud aws --dry-run
+  train.py --cloud gcp --nodes 2     # one run on two GPU nodes placed close together
+
+Nothing here depends on the cloud. --cloud <name> looks up [clouds.<name>] in
+yd-training.toml, which names two things in YellowDog, made by that cloud's setup
+script (configure.py for aws, configure_gcp.py for gcp):
+
+  worker_tag          a single-node run (or each run of a sweep) goes to the
+                      standing worker pool with this tag
+  multinode_template  --nodes 2 makes a worker pool for the run from this
+                      compute requirement template (multinode.py), and shuts it
+                      down when the run ends
 
 A sweep submits one task per entry, each with those training settings on top of
 the others. Sweep runs publish to their own branch of the repository
 (sweep-<run id>), never to main, so they can't overwrite the published model.
 With [pool] max_nodes above 1 in yd-training.toml they run in parallel, each on
 its own node, wherever YellowDog finds capacity.
+
+--nodes 2 trains one model on two nodes at once (PyTorch DDP).
 
 Settings can come from .env; see .env.example. HF_TOKEN is set as an environment
 variable on each task. yd-training.ipynb drives the same functions from a notebook.
@@ -32,6 +45,7 @@ from pathlib import Path
 from typing import Callable
 
 from yellowdog_client import PlatformClient
+from yellowdog_client.common.json import Json
 from yellowdog_client.model import (
     RunSpecification,
     Task,
@@ -42,11 +56,12 @@ from yellowdog_client.model import (
     WorkRequirementStatus,
 )
 
-from yd_common import NAMESPACE, WORKER_TAG, make_client, missing_env
+import multinode
+from yd_common import NAMESPACE, cloud, clouds, make_client, missing_env
 
 TASK_DIR = Path(__file__).resolve().parent / "task"
 TASK_FILES = [
-    "run_task.sh", "train_model.py", "dataset.py", "tabular_model.py", "onnx_export.py", "predict.py", "requirements.txt",
+    "run_task.sh", "train_model.py", "dataset.py", "tabular_model.py", "onnx_export.py", "predict.py", "requirements.lock",
 ]
 DATASET = Path(__file__).resolve().parent / "dataset" / "cal_housing.tgz"
 
@@ -123,11 +138,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-repo", default=os.environ.get("HF_REPO"), help="Hugging Face repository to publish to, org/name.")
     parser.add_argument("--public", action="store_true", help="Create the repository as public (default private).")
     parser.add_argument("--namespace", default=NAMESPACE)
-    parser.add_argument("--worker-tag", default=WORKER_TAG, help="Workers the task may run on.")
+    parser.add_argument(
+        "--cloud", choices=sorted(clouds()),
+        help="Required: where to run, as named in yd-training.toml's [clouds.<name>]. There is no default.",
+    )
+    parser.add_argument("--worker-tag", help="Overrides the worker tag from [clouds.<name>].")
     parser.add_argument(
         "--device", choices=["cuda", "cpu"], default="cuda", help="cuda fails the task unless it can use a GPU."
     )
     parser.add_argument("--timeout-minutes", type=int, default=30, help="Aborts a task if it runs longer than this.")
+    parser.add_argument(
+        "--nodes", type=int, default=1, choices=[1, 2],
+        help="2 trains on two GPU nodes at once, in a pool made for the run from the cloud's multinode_template.",
+    )
     parser.add_argument("--epochs", type=int, help="Passed to task/train_model.py.")
     parser.add_argument("--seed", type=int, help="Passed to task/train_model.py.")
     parser.add_argument(
@@ -170,6 +193,7 @@ def build_work_requirement(
                 "TORCH_DEVICE": args.device,
                 "RUN_ID": run.run_id,
                 "TRAIN_ARGS": run.train_args,
+                "NODES": str(args.nodes),
             },
         )
         for run in runs
@@ -277,6 +301,38 @@ def print_dry_run(work_requirement: WorkRequirement, tasks: list[Task]) -> None:
     print(json.dumps({"workRequirement": asdict(work_requirement), "tasks": shown}, indent=2, default=str))
 
 
+def print_pool_dry_run(settings: dict, target: dict, namespace: str, run_id: str) -> None:
+    """The run's pool as it would be requested, with the SSH keys left out."""
+    keys = multinode.RunKeys("<private key>", "<public key>", "<host private key>", "<host public key>")
+    usage, properties = multinode.build_pool_request(
+        settings, target, namespace, run_id, f"<template {namespace}/{target['multinode_template']}>", keys
+    )
+    usage.userData = f"<{len(usage.userData)} characters: worker-userdata.sh and multinode.USER_DATA_EXTRA>"
+    for groups in properties.nodeConfiguration.nodeEvents.values():
+        for group in groups:
+            for action in group.actions:
+                if getattr(action, "path", "") == "mn-sshd.sh":
+                    action.content = "<multinode.SECONDARY_SSHD>"
+    # As the SDK sends it, so this shows the request the platform would get.
+    print(json.dumps({"pool": Json.dump({"requirementTemplateUsage": usage, "provisionedProperties": properties})}, indent=2))
+
+
+def resolve_target(args: argparse.Namespace, run_id: str) -> tuple[dict, dict | None]:
+    """The cloud's [clouds.<name>] entry, and [multinode] for a multi-node run, else None.
+
+    Sets args.worker_tag to where the task goes: the cloud's standing pool, or for
+    --nodes 2 the pool made for this run alone.
+    """
+    target = cloud(args.cloud)
+    if args.worker_tag:
+        target["worker_tag"] = args.worker_tag
+    if args.nodes > 1:
+        args.worker_tag = multinode.worker_tag(target, run_id)
+        return target, multinode.settings()
+    args.worker_tag = target["worker_tag"]
+    return target, None
+
+
 def new_run_id() -> str:
     return f"yd-training-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
 
@@ -292,20 +348,37 @@ def main() -> int:
         runs = plan_runs(run_id, base, args.sweep)
     except (ValueError, TypeError, AttributeError) as error:
         parser.error(f"--sweep: {error}")
+    if not args.cloud:
+        parser.error(f"say where to run: --cloud {' or --cloud '.join(sorted(clouds()))}")
+    if args.nodes > 1:
+        if args.sweep:
+            parser.error("--nodes 2 trains one model; it can't be combined with --sweep")
+        if args.device != "cuda":
+            parser.error("--nodes 2 trains with NCCL, which needs --device cuda")
+    target, multinode_settings = resolve_target(args, run_id)
     work_requirement, tasks = build_work_requirement(args, run_id, runs, os.environ.get("HF_TOKEN", ""))
 
     if args.dry_run:
         print_dry_run(work_requirement, tasks)
+        if multinode_settings:
+            print_pool_dry_run(multinode_settings, target, args.namespace, run_id)
         return 0
 
     if missing_env("YD_KEY", "YD_SECRET", "HF_TOKEN"):
         return 2
 
     client = make_client()
+    pool_id = None
     try:
+        if multinode_settings:
+            pool_id, what = multinode.provision(client, multinode_settings, target, args.namespace, run_id)
+            print(f"started worker pool {pool_id} for this run: {what}; tag {args.worker_tag}", flush=True)
         work_requirement_id = submit(client, work_requirement, tasks)
         print(f"submitted work requirement {work_requirement_id} ({run_id}, {len(runs)} task{'s' * (len(runs) > 1)})", flush=True)
         if args.no_wait:
+            if pool_id:
+                print("the run's pool shuts itself down once idle; it isn't being followed", flush=True)
+                pool_id = None
             return 0
         status = follow(client, work_requirement_id)
         # run_task.sh pushes each task's output there, success or failure.
@@ -314,6 +387,9 @@ def main() -> int:
             print(f"log: {run.log_url(args.hf_repo)}{where}")
         return status
     finally:
+        if pool_id:
+            multinode.shutdown(client, pool_id)
+            print(f"shut down worker pool {pool_id}", flush=True)
         client.close()
 
 
