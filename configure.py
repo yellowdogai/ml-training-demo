@@ -481,7 +481,8 @@ def pool_sources(client, namespace: str, worker_tag: str) -> list[dict]:
         rows.append({
             "source": source.name,
             "region": getattr(source, "region", ""),
-            "zone": getattr(source, "availabilityZone", ""),
+            # AWS sources call it availabilityZone, Compute Engine ones zone.
+            "zone": getattr(source, "availabilityZone", None) or getattr(source, "zone", None) or "",
             "status": source.status.name if source.status else "",
             "instances": source.instanceSummary.aliveCount if source.instanceSummary else 0,
             "message": message,

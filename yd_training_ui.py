@@ -1,8 +1,15 @@
 """The buttons and views behind yd-training.ipynb. Each notebook step calls one function here.
 
+Step 1 chooses the cloud, AWS or Google Cloud, with nothing chosen until you pick. The
+set-up steps (check, set up, clean up) are that cloud's: they drive configure.py or
+configure_gcp.py. Training, results and sweeps are the same for both: like train.py,
+they only use the YellowDog names in the cloud's [clouds.<name>] entry.
+
 Nothing that costs money or changes an account happens without a button click. For a
-headless run (jupyter nbconvert --execute), set DEMO_AUTO=1 to click Apply and Start
-training automatically; DEMO_SWEEP=1 also starts the sweep. Clean up is never automatic.
+headless run (jupyter nbconvert --execute), set DEMO_CLOUD to aws or gcp, and
+DEMO_AUTO=1 to click Apply and Start training automatically; DEMO_NODES=2 makes that
+training run multi-node, and DEMO_SWEEP=1 also starts the sweep. Clean up is never
+automatic.
 """
 
 import os
@@ -12,9 +19,8 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import json  # noqa: E402
-from html import escape  # values from AWS, YellowDog and Hugging Face go into HTML escaped
+from html import escape  # values from the clouds, YellowDog and Hugging Face go into HTML escaped
 import shutil
-import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -28,8 +34,10 @@ import plotly.express as px
 from IPython.display import HTML, Markdown, display
 
 import configure
+import configure_gcp
+import multinode
 import train
-from yd_common import NAMESPACE, cloud, make_client  # also loads .env
+from yd_common import NAMESPACE, clouds, make_client  # also loads .env
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "task"))
@@ -37,14 +45,24 @@ from dataset import REPO_COPY, load_california_housing  # noqa: E402
 
 AUTO = os.environ.get("DEMO_AUTO") == "1"
 AUTO_SWEEP = os.environ.get("DEMO_SWEEP") == "1"
-# On-demand price range of a g5.xlarge across the example's regions, for the cost notes.
-PRICE_PER_HOUR = "about $1.00 to $1.40"
+AUTO_CLOUD = os.environ.get("DEMO_CLOUD") or None
+AUTO_NODES = int(os.environ.get("DEMO_NODES") or 1)
 POLL_SECONDS = 10
 CALL_TIMEOUT = 30  # the SDK's requests have no timeout; a stalled one must not freeze the view
+
+# What the notebook can set up in each cloud. The GPU and price notes are for the
+# machine types in yd-training.toml as shipped: on-demand, per node, per hour.
+SETUPS = {
+    "aws": {"label": "AWS", "setup": "configure.py", "gpu": "NVIDIA A10G", "price": "about $1.00 to $1.40",
+            "machine": lambda config: config["instance_type"]},
+    "gcp": {"label": "Google Cloud", "setup": "configure_gcp.py", "gpu": "NVIDIA L4", "price": "about $0.85",
+            "machine": lambda config: config["machine_type"]},
+}
 
 STATE_COLOURS = {"node running": "#2ca02c", "no capacity": "#d62728", "some zones full": "#ff7f0e",
                  "not tried": "#bbbbbb", "usable": "#4c78a8", "skipped": "#d62728"}
 REGION_PLACES = {
+    # AWS
     "us-east-1": ("N. Virginia", 38.9, -77.4), "us-east-2": ("Ohio", 40.0, -83.0),
     "us-west-1": ("N. California", 37.8, -122.4), "us-west-2": ("Oregon", 45.6, -121.2),
     "ca-central-1": ("Montreal", 45.5, -73.6), "sa-east-1": ("Sao Paulo", -23.6, -46.6),
@@ -55,23 +73,60 @@ REGION_PLACES = {
     "ap-northeast-2": ("Seoul", 37.6, 127.0), "ap-northeast-3": ("Osaka", 34.7, 135.5),
     "ap-southeast-1": ("Singapore", 1.4, 103.8), "ap-southeast-2": ("Sydney", -33.9, 151.2),
     "ap-east-1": ("Hong Kong", 22.3, 114.2),
+    # Google Cloud
+    "us-central1": ("Iowa", 41.3, -95.9), "us-east1": ("South Carolina", 33.2, -80.0),
+    "us-east4": ("N. Virginia", 39.0, -77.5), "us-west1": ("Oregon", 45.6, -121.2),
+    "us-west4": ("Las Vegas", 36.2, -115.1), "europe-west1": ("Belgium", 50.4, 3.8),
+    "europe-west2": ("London", 51.5, -0.1), "europe-west3": ("Frankfurt", 50.1, 8.7),
+    "europe-west4": ("Netherlands", 53.4, 6.8), "asia-east1": ("Taiwan", 24.1, 120.5),
+    "asia-northeast1": ("Tokyo", 35.7, 139.7), "asia-southeast1": ("Singapore", 1.4, 103.8),
 }
 
-_state = {"run": None, "runs": [], "plan": None}
+_state = {"cloud": None, "run": None, "runs": []}
 _calls = ThreadPoolExecutor(max_workers=4)
 
 
-# The notebook is the AWS demo: its set-up step runs configure.py. train.py --cloud gcp
-# is the same with Google Cloud.
-CLOUD = "aws"
-# Where single-node runs go: the pool configure.py makes, as [clouds.aws] names it.
-WORKER_TAG = cloud(CLOUD)["worker_tag"]
+class NoCloud(Exception):
+    """A step that needs a cloud ran before one was chosen in step 1."""
 
 
 # --- Small helpers --------------------------------------------------------------------
 
-def _config() -> dict:
-    return configure.load_config()
+def _cloud() -> str:
+    if not _state["cloud"]:
+        raise NoCloud
+    return _state["cloud"]
+
+
+def _needs_cloud(step):
+    """For a step's function: show how to choose a cloud, rather than fail, if none is chosen yet."""
+    def wrapped(*args, **kwargs):
+        try:
+            return step(*args, **kwargs)
+        except NoCloud:
+            display(_box("warn", "Choose a cloud in step 1 first,", "then run this cell again."))
+    wrapped.__doc__, wrapped.__name__ = step.__doc__, step.__name__
+    return wrapped
+
+
+def _config(name: str | None = None) -> dict:
+    """The chosen cloud's settings, as its setup script reads them."""
+    name = name or _cloud()
+    return configure.load_config() if name == "aws" else configure_gcp.load_config()
+
+
+def _label(name: str | None = None) -> str:
+    return SETUPS[name or _cloud()]["label"]
+
+
+def _machine(config: dict) -> str:
+    setup = SETUPS[_cloud()]
+    return f"{setup['machine'](config)} (1 × {setup['gpu']})"
+
+
+def _locations(config: dict) -> list[str]:
+    """The regions the cloud's templates try, in order."""
+    return config["regions"] if _cloud() == "aws" else [config["region"]]
 
 
 def _box(kind: str, title: str, body: str = "") -> HTML:
@@ -178,7 +233,83 @@ def _click_if_auto(handler, button: widgets.Button) -> None:
         handler(button)
 
 
-# --- Step 1: check ----------------------------------------------------------------------
+def _keyring_warnings(client, keyring: str, worker_tag: str) -> list[str]:
+    """What step 2 should point out before Apply, the same for every cloud."""
+    warnings = []
+    names = {k.name for k in client.keyring_client.find_all_keyrings()}
+    if keyring not in names:
+        warnings.append(f"The keyring <b>{keyring}</b> is new. Its password is shown <b>once</b> after Apply: "
+                        "save it somewhere safe, because YellowDog can't show it again.")
+    pools = list(configure.our_pools(client, NAMESPACE, worker_tag))
+    if any(p.claimedWorkerCount or p.workingWorkerCount for p in pools):
+        warnings.append("The current worker pool is running a task, so it won't be replaced until it's idle.")
+    elif pools:
+        warnings.append(f"The current worker pool ({escape(pools[0].name)}) will be replaced by a new one.")
+    return warnings
+
+
+# --- Step 1: choose a cloud -------------------------------------------------------------
+
+def choose_cloud() -> None:
+    """Step 1: AWS or Google Cloud, for every step after this one. Nothing is chosen until you pick."""
+    options = [(SETUPS[name]["label"], name) for name in clouds() if name in SETUPS]
+    picker = widgets.ToggleButtons(options=options, value=None, style={"button_width": "160px"})
+    shown = widgets.Output()
+
+    def chosen(change):
+        _state["cloud"] = change["new"]
+        with shown:
+            shown.clear_output()
+            config = _config()
+            where = (f"{len(config['regions'])} AWS regions" if _cloud() == "aws"
+                     else f"{len(config['zones'])} zones of {config['region']}")
+            display(_box("ok", f"Using {_label()}.",
+                         f"Training runs on {_machine(config)}, in {where}, tried in order. "
+                         f"Set up with {SETUPS[_cloud()]['setup']}'s settings in <code>yd-training.toml</code>. "
+                         "Run the next cells. To switch clouds, pick the other one and run them again."))
+
+    picker.observe(chosen, names="value")
+    display(widgets.HTML("<b>Where should training run?</b>"), picker, shown)
+    if AUTO:
+        if AUTO_CLOUD not in SETUPS:
+            raise RuntimeError("a headless run needs DEMO_CLOUD set to aws or gcp")
+        picker.value = AUTO_CLOUD
+
+
+# --- Step 2: check ----------------------------------------------------------------------
+
+def _aws_checks() -> list[tuple[bool, str, str]]:
+    profile = os.environ.get("AWS_PROFILE", "")
+    if not shutil.which("aws"):
+        return [(False, "AWS CLI installed", "Install the AWS CLI, then restart JupyterLab.")]
+    try:
+        account = configure.account_id()
+        return [(True, f"Signed in to AWS (account {account}{', profile ' + profile if profile else ''})", "")]
+    except RuntimeError as error:
+        hint = f"aws sso login --profile {profile}" if profile else "aws sso login (or aws configure)"
+        return [(False, "Signed in to AWS", f"Run <code>{hint}</code> in a terminal, then run this cell again. "
+                                            f"To use a named profile, set AWS_PROFILE in .env. ({escape(str(error))})")]
+
+
+def _gcp_checks() -> list[tuple[bool, str, str]]:
+    if not shutil.which("gcloud"):
+        return [(False, "gcloud CLI installed",
+                 'Install it from <a href="https://cloud.google.com/sdk/docs/install" target="_blank">'
+                 "cloud.google.com/sdk</a>, then restart JupyterLab.")]
+    try:
+        project = configure_gcp.project_of(_config())
+    except SystemExit as error:
+        return [(False, "Google Cloud project named", f"{escape(str(error))}.")]
+    gcloud = configure_gcp.Gcloud(project)
+    accounts = gcloud("auth", "list", "--filter=status:ACTIVE", check=False) or []
+    if not accounts:
+        return [(False, "Signed in to gcloud", "Run <code>gcloud auth login</code> in a terminal, then run this cell again.")]
+    results = [(True, f"Signed in to gcloud ({escape(accounts[0].get('account', '?'))})", "")]
+    found = gcloud("projects", "describe", project, check=False)
+    results.append((bool(found), f"Google Cloud project {escape(project)} reachable",
+                    "Check the project ID, and that this account can use it."))
+    return results
+
 
 def _checks() -> list[tuple[bool, str, str]]:
     results = []
@@ -187,18 +318,7 @@ def _checks() -> list[tuple[bool, str, str]]:
                       ("HF_TOKEN", "a Hugging Face token with write access")):
         results.append((bool(os.environ.get(name)), f"{name} is set in .env", f"Add {name}: {why}."))
 
-    profile = os.environ.get("AWS_PROFILE", "")
-    if not shutil.which("aws"):
-        results.append((False, "AWS CLI installed", "Install the AWS CLI, then restart JupyterLab."))
-    else:
-        try:
-            account = configure.account_id()
-            results.append((True, f"Signed in to AWS (account {account}{', profile ' + profile if profile else ''})", ""))
-        except RuntimeError as error:
-            hint = f"aws sso login --profile {profile}" if profile else "aws sso login (or aws configure)"
-            results.append((False, "Signed in to AWS",
-                            f"Run <code>{hint}</code> in a terminal, then run this cell again. "
-                            f"To use a named profile, set AWS_PROFILE in .env. ({error})"))
+    results += _aws_checks() if _cloud() == "aws" else _gcp_checks()
 
     results.append((bool(configure.yd_path()), "YellowDog CLI installed",
                     "Run <code>python -m pip install -r requirements.txt</code> in a terminal, then restart JupyterLab."))
@@ -226,8 +346,9 @@ def _checks() -> list[tuple[bool, str, str]]:
     return results
 
 
+@_needs_cloud
 def check() -> bool:
-    """Step 1: everything the demo needs, with how to fix anything missing."""
+    """Step 2: everything the demo needs in the chosen cloud, with how to fix anything missing."""
     results = _checks()
     rows = "".join(
         f'<tr><td style="font-size:18px">{"✅" if ok else "❌"}</td><td>{label}'
@@ -236,7 +357,7 @@ def check() -> bool:
     )
     display(HTML(f"<table>{rows}</table>"))
     if all(ok for ok, _, _ in results):
-        display(_box("ok", "All set.", "Go on to step 2."))
+        display(_box("ok", "All set.", "Go on to step 3."))
         return True
     display(_box("bad", "Fix the items marked ❌, then run this cell again.",
                  "Settings go in the <code>.env</code> file in the project folder. After changing it, "
@@ -244,10 +365,37 @@ def check() -> bool:
     return False
 
 
-# --- Step 2: configure ------------------------------------------------------------------
+# --- Step 3: set up ---------------------------------------------------------------------
 
-def set_up() -> None:
-    """Step 2: show what will be set up and any warnings, then apply it with a button."""
+def _apply_button(apply) -> None:
+    button = _button("Apply configuration")
+    result = widgets.Output()
+    display(widgets.HTML("<b>If that looks right, click Apply.</b> It takes about a minute, and is safe to repeat."),
+            button, result)
+
+    def clicked(_):
+        button.disabled, button.description = True, "Applying..."
+        with result:
+            client = make_client()
+            try:
+                password = apply(client)
+                if password:
+                    _show_password(password)
+                display(_box("ok", "Configured.", "Go on to step 4."))
+                button.description = "Applied"
+            except (Exception, SystemExit) as error:
+                display(_box("bad", "Configuration failed:", escape(str(error))))
+                button.disabled, button.description = False, "Try again"
+                if AUTO:
+                    raise
+            finally:
+                client.close()
+
+    button.on_click(clicked)
+    _click_if_auto(clicked, button)
+
+
+def _set_up_aws() -> None:
     config = _config()
     display(Markdown(f"Looking up {len(config['regions'])} regions in AWS. This takes about 20 seconds..."))
     out = widgets.Output()
@@ -264,20 +412,20 @@ def set_up() -> None:
     _region_map(frame, "state").show()
     display(frame[["order", "region", "place", "state", "zones"]].set_index("order"))
 
-    # What will happen, and what to watch out for.
     keyring, _, credential = config["credential"].partition("/")
+    worker_tag = config["target"]["worker_tag"]
     n_sources = sum(len(r.subnets) for r in regions)
     plan = [
         f"AWS: the IAM user <b>{config['iam_user']}</b>, which may only launch {config['instance_type']} instances "
         f"tagged Project=yd-training in these regions, and stop or terminate only those (aws-policy.json).",
-        f"AWS: a security group <b>{configure.SECURITY_GROUP}</b> with no inbound rules in each region's VPC, "
-        f"so nodes share a network with nothing else (already there in "
-        f"{sum(1 for r in regions if r.security_group)} of {len(regions)}).",
+        f"AWS: security groups <b>{configure.SECURITY_GROUP}</b>, with no inbound rules, and "
+        f"<b>{configure.MULTINODE_SECURITY_GROUP}</b>, open only to its own members, in each region's VPC.",
         f"YellowDog: its access key in the keyring <b>{keyring}</b>, an image family, "
-        f"<b>{n_sources}</b> compute sources in <b>{len(regions)}</b> regions, and the template "
-        f"<b>{configure.template_name(config)}</b>, in namespace <b>{NAMESPACE}</b>.",
-        f"A worker pool with up to <b>{config['pool']['max_nodes']}</b> {config['instance_type']} node(s). "
-        f"It starts empty and costs nothing until you train.",
+        f"<b>{n_sources}</b> compute sources in <b>{len(regions)}</b> regions and the template "
+        f"<b>{configure.template_name(config)}</b>; and for multi-node runs, as many sources again and the template "
+        f"<b>{configure.multinode_template_name(config)}</b>. All in namespace <b>{NAMESPACE}</b>.",
+        f"A worker pool, tag <b>{worker_tag}</b>, with up to <b>{config['pool']['max_nodes']}</b> "
+        f"{config['instance_type']} node(s). It starts empty and costs nothing until you train.",
     ]
     display(_box("info", "Clicking Apply will set up:", "<br>".join("• " + p for p in plan)))
 
@@ -288,15 +436,7 @@ def set_up() -> None:
                         "See the reasons printed above the map; edit yd-training.toml to change.")
     client = make_client()
     try:
-        names = {k.name for k in client.keyring_client.find_all_keyrings()}
-        if keyring not in names:
-            warnings.append(f"The keyring <b>{keyring}</b> is new. Its password is shown <b>once</b> after Apply: "
-                            "save it somewhere safe, because YellowDog can't show it again.")
-        pools = list(configure.our_pools(client, NAMESPACE, WORKER_TAG))
-        if any(p.claimedWorkerCount or p.workingWorkerCount for p in pools):
-            warnings.append("The current worker pool is running a task, so it won't be replaced until it's idle.")
-        elif pools:
-            warnings.append(f"The current worker pool ({pools[0].name}) will be replaced by a new one.")
+        warnings += _keyring_warnings(client, keyring, worker_tag)
     finally:
         client.close()
     if not regions:
@@ -306,45 +446,82 @@ def set_up() -> None:
     for warning in warnings:
         display(_box("warn", "Check:", warning))
 
-    button = _button("Apply configuration")
-    result = widgets.Output()
-    display(widgets.HTML("<b>If that looks right, click Apply.</b> It takes about a minute, and is safe to repeat."),
-            button, result)
+    def apply(client):
+        print("1. AWS IAM user")
+        configure.ensure_iam_user(config["iam_user"], config)
+        print("2. YellowDog keyring")
+        password = configure.ensure_credential(client, config["iam_user"], keyring, credential, False)
+        print("3. Security groups and YellowDog templates")
+        configure.ensure_security_groups(regions, multinode=True)
+        configure.RESOURCES.write_text(json.dumps(configure.all_resources(regions, config, NAMESPACE), indent=2) + "\n",
+                                       encoding="utf-8")
+        configure.yd_cli("resource", "create", "--namespace", NAMESPACE, str(configure.RESOURCES))
+        print("4. Worker pool")
+        configure.replace_pool(client, config["pool"], NAMESPACE, worker_tag, configure.template_name(config))
+        return password
 
-    def apply(_):
-        button.disabled, button.description = True, "Applying..."
-        with result:
-            client = make_client()
-            try:
-                print("1. AWS IAM user")
-                configure.ensure_iam_user(config["iam_user"], config)
-                print("2. YellowDog keyring")
-                password = configure.ensure_credential(client, config["iam_user"], keyring, credential, False)
-                if password:
-                    _show_password(password)
-                print("3. Security groups and YellowDog templates")
-                # As configure.py does: the multi-node template and its security group too.
-                configure.ensure_security_groups(regions, multinode=True)
-                configure.RESOURCES.write_text(json.dumps(configure.all_resources(regions, config, NAMESPACE), indent=2) + "\n",
-                                               encoding="utf-8")
-                configure.yd_cli("resource", "create", "--namespace", NAMESPACE, str(configure.RESOURCES))
-                print("4. Worker pool")
-                configure.replace_pool(client, config["pool"], NAMESPACE, WORKER_TAG, configure.template_name(config))
-                display(_box("ok", "Configured.", "Go on to step 3."))
-                button.description = "Applied"
-            except (Exception, SystemExit) as error:
-                display(_box("bad", "Configuration failed:", escape(str(error))))
-                button.disabled, button.description = False, "Try again"
-                if AUTO:
-                    raise
-            finally:
-                client.close()
-
-    button.on_click(apply)
-    _click_if_auto(apply, button)
+    _apply_button(apply)
 
 
-# --- Step 3: train ----------------------------------------------------------------------
+def _set_up_gcp() -> None:
+    config = _config()
+    try:
+        project = configure_gcp.project_of(config)
+    except SystemExit as error:
+        display(_box("bad", "No project.", f"{escape(str(error))}. Then run step 2 again."))
+        return
+    gcloud = configure_gcp.Gcloud(project)
+    display(Markdown(f"Checking project **{escape(project)}**: the image, and {len(config['zones'])} zones..."))
+    out = widgets.Output()
+    display(out)
+    with out:  # each zone's result, including why any was skipped
+        try:
+            image = configure_gcp.check_image(gcloud, config)
+            print(f"image {image}")
+            zones = configure_gcp.usable_zones(gcloud, config)
+        except (SystemExit, RuntimeError) as error:
+            display(_box("bad", "Can't set up yet:", escape(str(error))))
+            return
+    frame = pd.DataFrame({"order": range(1, len(config["zones"]) + 1), "zone": config["zones"],
+                          "state": ["usable" if z in zones else "skipped" for z in config["zones"]]})
+    display(frame.set_index("order"))
+
+    keyring, _, _ = config["credential"].partition("/")
+    worker_tag = config["target"]["worker_tag"]
+    plan = [
+        f"Google Cloud, in project <b>{escape(project)}</b>: service accounts <b>{config['provisioner']}</b> "
+        f"(Compute Instance Admin, and use of the node account only) and <b>{config['node_account']}</b> (no roles).",
+        f"Google Cloud: a firewall rule <b>{configure_gcp.FIREWALL_RULE}</b> that lets the nodes reach each other, "
+        f"and nothing else reach them, on network {config.get('network', 'default')}.",
+        f"YellowDog: a key for {config['provisioner']} in the keyring <b>{keyring}</b>; <b>{len(zones)}</b> compute "
+        f"sources and the template <b>{configure_gcp.template_name(config)}</b>; and for multi-node runs, as many "
+        f"sources again in compact placements and the template <b>{configure_gcp.multinode_template_name(config)}</b>. "
+        f"All in namespace <b>{NAMESPACE}</b>.",
+        f"A worker pool, tag <b>{worker_tag}</b>, with up to <b>{config['pool']['max_nodes']}</b> "
+        f"{config['machine_type']} node(s). It starts empty and costs nothing until you train.",
+    ]
+    display(_box("info", "Clicking Apply will set up:", "<br>".join("• " + p for p in plan)))
+    client = make_client()
+    try:
+        warnings = _keyring_warnings(client, keyring, worker_tag)
+    finally:
+        client.close()
+    skipped = [z for z in config["zones"] if z not in zones]
+    if skipped:
+        warnings.append(f"{len(skipped)} zone(s) skipped and won't be used: {', '.join(skipped)}. See the reasons above.")
+    for warning in warnings:
+        display(_box("warn", "Check:", warning))
+
+    _apply_button(lambda client: configure_gcp.apply(client, gcloud, config, NAMESPACE, zones))
+
+
+@_needs_cloud
+def set_up() -> None:
+    """Step 3: show what will be set up in the chosen cloud and any warnings, then apply it with a button."""
+    _set_up_aws() if _cloud() == "aws" else _set_up_gcp()
+
+
+# --- Step 4: train ----------------------------------------------------------------------
 
 def _region_states(regions: pd.DataFrame, sources: pd.DataFrame) -> pd.DataFrame:
     states = []
@@ -362,10 +539,13 @@ def _region_states(regions: pd.DataFrame, sources: pd.DataFrame) -> pd.DataFrame
     return merged.fillna({"state": "not tried"})
 
 
-def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML) -> str:
-    """Refresh the live view until the work finishes; returns its final status."""
+def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML, worker_tag: str) -> str:
+    """Refresh the live view until the work finishes; returns its final status.
+
+    The same for every cloud: the pool's compute sources and the tasks, from YellowDog.
+    """
     client = make_client()
-    regions = _regions_frame(_config()["regions"])
+    regions = _regions_frame(_locations(_config()))
     started = time.time()
     try:
         while True:
@@ -375,13 +555,13 @@ def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML)
                 time.sleep(POLL_SECONDS)
                 continue
             status = requirement.status.name
-            sources = pd.DataFrame(_call(configure.pool_sources, client, NAMESPACE, WORKER_TAG) or [])
+            sources = pd.DataFrame(_call(configure.pool_sources, client, NAMESPACE, worker_tag) or [])
             tasks = pd.DataFrame(_call(train.task_states, client, work_requirement_id) or [])
             minutes = (time.time() - started) / 60
             where = ""
             if not tasks.empty and (tasks["region"] != "").any():
                 running = tasks[tasks["region"] != ""].iloc[0]
-                where = f" on a node in <b>{escape(running['source'].removeprefix('g5-xlarge-'))}</b>"
+                where = f" on a node from <b>{escape(running['source'])}</b>"
             header.value = (f"<b>{escape(requirement.name)}</b>: <b>{escape(status)}</b>{where} "
                             f"<span style='color:#666'>({minutes:.1f} min, updated {time.strftime('%H:%M:%S')})</span>")
             with view:
@@ -400,25 +580,44 @@ def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML)
         client.close()
 
 
-def _start(runs: list, button: widgets.Button, done_label: str) -> bool:
-    """Submit runs, show them live, then report each one's outcome."""
+def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1) -> bool:
+    """Submit runs to the chosen cloud, show them live, then report each one's outcome.
+
+    As train.py does: the cloud's [clouds.<name>] entry says where the task goes, and a
+    multi-node run gets a pool of its own from the cloud's template.
+    """
     header, view, outcome = widgets.HTML(), widgets.Output(), widgets.Output()
     display(header, view, outcome)
     name = runs[0].run_id.rsplit("-", 1)[0] if len(runs) > 1 else runs[0].run_id
-    options = train.default_options(cloud=CLOUD, worker_tag=WORKER_TAG)
+    options = train.default_options(cloud=_cloud(), nodes=nodes)
+    target, multinode_settings = train.resolve_target(options, runs[0].run_id)
     requirement, tasks = train.build_work_requirement(options, name, runs, os.environ["HF_TOKEN"])
     client = make_client()
+    pool_id, finished = None, False
     try:
+        if multinode_settings:
+            header.value = "Starting a worker pool for this run..."
+            pool_id, what = multinode.provision(client, multinode_settings, target, NAMESPACE, runs[0].run_id)
+            with outcome:
+                display(_box("info", "A worker pool for this run:", escape(what)))
         header.value = "Submitting (and making sure the dataset is on Hugging Face)..."
         requirement_id = train.submit(client, requirement, tasks)
-    finally:
-        client.close()
-    header.value = "Submitted. YellowDog is looking for a GPU..."
-    status = _watch(requirement_id, view, header)
-    client = make_client()
-    try:
+        header.value = "Submitted. YellowDog is looking for capacity..."
+        status = _watch(requirement_id, view, header, options.worker_tag)
+        finished = True
         states = {s["run"]: s for s in train.task_states(client, requirement_id)}
     finally:
+        if pool_id and (finished or "requirement_id" not in locals()):
+            multinode.shutdown(client, pool_id)
+            with outcome:
+                display(_box("ok", "The run's worker pool is shut down."))
+        elif pool_id:
+            # Stopped while the run goes on: the run is left to finish, and its pool
+            # shuts itself down once idle.
+            with outcome:
+                display(_box("warn", "The live view stopped, but the run carries on.",
+                             f"Its worker pool shuts itself down {multinode_settings['idle_pool_minutes']} "
+                             "minutes after the run ends."))
         client.close()
     with outcome:
         for run in runs:
@@ -439,20 +638,39 @@ def _start(runs: list, button: widgets.Button, done_label: str) -> bool:
     return all(states.get(r.run_id, {}).get("status") == "COMPLETED" for r in runs)
 
 
+@_needs_cloud
 def start_training() -> None:
-    """Step 3: choose settings, then start a training run with a button and watch it live."""
+    """Step 4: choose settings and one node or two, then start a training run with a button and watch it live."""
     config = _config()
+    setup = SETUPS[_cloud()]
     epochs = widgets.IntSlider(value=100, min=10, max=300, step=10, description="Epochs",
                                style={"description_width": "80px"}, layout=widgets.Layout(width="420px"))
     seed = widgets.IntText(value=42, description="Seed", style={"description_width": "80px"},
                            layout=widgets.Layout(width="200px"))
+    nodes = widgets.ToggleButtons(options=[("1 node", 1), ("2 nodes, close together", 2)], value=AUTO_NODES,
+                                  description="Nodes", style={"description_width": "80px", "button_width": "190px"})
+    plan = widgets.HTML()
     button = _button("Start training")
-    display(widgets.HTML("<b>1.</b> Choose the settings (the defaults are fine):"), epochs, seed)
-    display(_box("info", "Clicking Start training will:",
-                 f"• start <b>one {config['instance_type']}</b> (1 × NVIDIA A10G) in the first region with capacity, "
-                 f"{PRICE_PER_HOUR} an hour on demand;<br>"
-                 "• take about <b>10 minutes</b>: ~4 to boot, ~2 to train, then 5 idle before it's terminated;<br>"
-                 f"• publish the model to <b>{os.environ.get('HF_REPO')}</b> on Hugging Face, replacing the one on main."))
+    display(widgets.HTML(f"<b>1.</b> Choose the settings (the defaults are fine). Training runs in <b>{_label()}</b>:"),
+            epochs, seed, nodes, plan)
+
+    def describe(_=None):
+        machine = _machine(config)
+        if nodes.value == 1:
+            what = (f"• start <b>one {machine}</b> in the first {'region' if _cloud() == 'aws' else 'zone'} with "
+                    f"capacity, {setup['price']} an hour on demand;<br>"
+                    "• take about <b>10 minutes</b>: ~4 to boot, ~2 to train, then 5 idle before it's terminated;<br>")
+        else:
+            what = (f"• start a worker pool for this run: <b>two {machine}</b> in one zone, placed close together, "
+                    f"or none, {setup['price']} an hour each;<br>"
+                    "• train one model on both GPUs at once, and measure the link between them;<br>"
+                    "• take about <b>5 minutes</b>, then shut the pool down;<br>")
+        plan.value = _box("info", "Clicking Start training will:", what +
+                          f"• publish the model to <b>{escape(os.environ.get('HF_REPO') or '?')}</b> on Hugging Face, "
+                          "replacing the one on main.").data
+
+    nodes.observe(describe, names="value")
+    describe()
     area = widgets.Output()
     display(widgets.HTML("<b>2.</b> Click to start. The view below updates every 10 seconds until the run ends."),
             button, area)
@@ -461,7 +679,7 @@ def start_training() -> None:
         button.disabled, button.description = True, "Training..."
         run = train.plan_runs(train.new_run_id(), {"epochs": epochs.value, "seed": seed.value})[0]
         _state["run"] = run
-        if not _start([run], button, "Train again") and AUTO:
+        if not _start([run], button, "Train again", nodes=nodes.value) and AUTO:
             raise RuntimeError(f"run {run.run_id} failed: see its log above")
 
     start = _guarded(start, button, "Try again", area)
@@ -469,10 +687,10 @@ def start_training() -> None:
     _click_if_auto(start, button)
 
 
-# --- Step 4: results --------------------------------------------------------------------
+# --- Step 5: results --------------------------------------------------------------------
 
 def results() -> None:
-    """Step 4: how good the model is, where it trained, and the model in use."""
+    """Step 5: how good the model is, where it trained, and the model in use. Needs no cloud chosen."""
     import onnxruntime
     from huggingface_hub import hf_hub_download
     from sklearn.model_selection import train_test_split
@@ -485,18 +703,29 @@ def results() -> None:
         display(_box("warn", "This notebook's run didn't publish a model,",
                      f"so this shows the latest one on main ({escape(str(metrics.get('run_id')))})."))
     node = metrics.get("node") or {}
+    links = metrics.get("interconnect") or {}
+    cards = [
+        ("Test RMSE", f"{metrics['test_rmse']:.3f}"),
+        ("Baseline (always the mean)", f"{metrics['baseline_test_rmse']:.3f}"),
+        ("R²", f"{metrics['test_r2']:.3f}"),
+        ("Cloud", SETUPS.get(node.get("cloud") or "", {}).get("label", node.get("cloud") or "?")),
+        ("Trained in", node.get("availability_zone") or "?"),
+        ("GPU", metrics.get("gpu_name") or "CPU"),
+        ("Nodes", links.get("world_size", 1)),
+        ("Training time", f"{metrics['train_seconds']} s"),
+    ]
+    if links:
+        cards += [("All-reduce latency", f"{links['latency_us']} µs"),
+                  ("Bus bandwidth", f"{links['bus_bandwidth_gbps']} Gbit/s")]
     display(HTML(
         "<div style='display:flex;gap:12px;flex-wrap:wrap'>" + "".join(
             f"<div style='border:1px solid #ddd;border-radius:6px;padding:10px 16px;min-width:140px'>"
             f"<div style='color:#666;font-size:12px'>{label}</div><div style='font-size:20px'><b>{escape(str(value))}</b></div></div>"
-            for label, value in (
-                ("Test RMSE", f"{metrics['test_rmse']:.3f}"),
-                ("Baseline (always the mean)", f"{metrics['baseline_test_rmse']:.3f}"),
-                ("R²", f"{metrics['test_r2']:.3f}"),
-                ("Trained in", node.get("availability_zone", "?")),
-                ("GPU", metrics.get("gpu_name") or "CPU"),
-                ("Training time", f"{metrics['train_seconds']} s"),
-            )) + "</div>"))
+            for label, value in cards) + "</div>"))
+    if links:
+        display(_box("info", "Between the two nodes:",
+                     "the latency is the time for the smallest all-reduce, and the bandwidth what a large one achieves. "
+                     "Both come from the run itself, and show what the close placement buys."))
     display(HTML(f"<p>Run <code>{escape(str(metrics['run_id']))}</code>, published at "
                  f'<a href="https://huggingface.co/{repo}/tree/{revision}" target="_blank">huggingface.co/{repo}</a>. '
                  "RMSE is in &#36;100,000s: lower is better.</p>"))
@@ -551,19 +780,21 @@ SWEEP_CHOICES = {
 }
 
 
+@_needs_cloud
 def sweep() -> None:
-    """Optional: train several variants at once, each on its own node, and rank them."""
+    """Optional: train several variants at once in the chosen cloud, each on its own node, and rank them."""
     config = _config()
     boxes = [widgets.Checkbox(value=i < 4, description=label, indent=False) for i, label in enumerate(SWEEP_CHOICES)]
     button = _button("Start sweep", style="warning")
-    display(widgets.HTML("<b>1.</b> Tick the variants to train (each adds to step 3's settings):"), widgets.VBox(boxes))
+    display(widgets.HTML(f"<b>1.</b> Tick the variants to train in <b>{_label()}</b> (each adds to step 4's settings):"),
+            widgets.VBox(boxes))
     max_nodes = config["pool"]["max_nodes"]
     if max_nodes < 2:
         display(_box("warn", f"The pool may only start {max_nodes} node, so the variants will run one after another.",
                      "To run them side by side, set <code>max_nodes</code> under <code>[pool]</code> in "
-                     "<code>yd-training.toml</code> to the number of variants, then click Apply in step 2 again."))
+                     "<code>yd-training.toml</code> to the number of variants, then click Apply in step 3 again."))
     display(_box("info", "Clicking Start sweep will:",
-                 f"• start one {config['instance_type']} per variant ({PRICE_PER_HOUR} an hour each), "
+                 f"• start one {_machine(config)} per variant ({SETUPS[_cloud()]['price']} an hour each), "
                  f"up to {max_nodes} at once, each wherever there's capacity;<br>"
                  "• publish each variant to its own branch, <b>not</b> main, then rank them by test RMSE."))
     area = widgets.Output()
@@ -611,16 +842,26 @@ def _rank(runs) -> None:
 
 # --- Optional: clean up -----------------------------------------------------------------
 
+@_needs_cloud
 def clean_up() -> None:
-    """Optional: remove everything step 2 made. Never automatic."""
+    """Optional: remove everything step 3 made in the chosen cloud. Never automatic."""
     config = _config()
-    confirm = widgets.Checkbox(value=False, indent=False,
-                               description=f"I want to remove the pool, templates, keyring and IAM user {config['iam_user']}")
+    name = _cloud()
+    if name == "aws":
+        what = f"the pools, templates, security groups, AWS credential and IAM user {config['iam_user']}"
+        kept = "Your VPCs and the Hugging Face repository are not touched."
+    else:
+        what = (f"the pools, templates, firewall rule, Google Cloud credential and service accounts "
+                f"{config['provisioner']} and {config['node_account']}")
+        kept = "The project and the Hugging Face repository are not touched."
+    confirm = widgets.Checkbox(value=False, indent=False, description=f"I want to remove {what}",
+                               layout=widgets.Layout(width="auto"))
     button = _button("Remove everything", style="danger")
     button.disabled = True
     result = widgets.Output()
-    display(_box("warn", "This removes everything step 2 set up.",
-                 "Your VPCs and the Hugging Face repository are not touched. Running step 2 again sets it all up afresh."),
+    display(_box("warn", f"This removes everything step 3 set up in {_label()}.",
+                 f"{kept} The keyring goes too once no other cloud's credential is in it. "
+                 "Running step 3 again sets it all up afresh."),
             confirm, button, result)
     confirm.observe(lambda change: setattr(button, "disabled", not change["new"]), names="value")
 
@@ -629,7 +870,11 @@ def clean_up() -> None:
         with result:
             client = make_client()
             try:
-                configure.teardown(client, config, NAMESPACE, WORKER_TAG)
+                if name == "aws":
+                    configure.teardown(client, config, NAMESPACE, config["target"]["worker_tag"])
+                else:
+                    gcloud = configure_gcp.Gcloud(configure_gcp.project_of(config))
+                    configure_gcp.teardown(client, gcloud, config, NAMESPACE)
                 display(_box("ok", "Removed."))
                 button.description = "Removed"
             except (Exception, SystemExit) as error:
@@ -639,4 +884,3 @@ def clean_up() -> None:
                 client.close()
 
     button.on_click(remove)
-

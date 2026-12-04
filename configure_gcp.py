@@ -266,6 +266,29 @@ def build_resources(zones: list[str], config: dict, project: str, namespace: str
     ]
 
 
+def apply(client, gcloud: Gcloud, config: dict, namespace: str, zones: list[str],
+          rotate_key: bool = False, keep_pool: bool = False) -> str | None:
+    """Steps 1 to 5, for the zones usable_zones found. Returns a new keyring's password, to show once."""
+    log("1. service accounts")
+    ensure_service_accounts(gcloud, config)
+    log("2. YellowDog keyring")
+    password = ensure_credential(client, gcloud, config, rotate_key)
+    log("3. firewall")
+    ensure_firewall(gcloud, config)
+    log("4. templates")
+    RESOURCES.write_text(json.dumps(build_resources(zones, config, gcloud.project, namespace), indent=2) + "\n",
+                         encoding="utf-8")
+    yd_cli("resource", "create", "--namespace", namespace, str(RESOURCES))
+    log(f"  templates {namespace}/{template_name(config)} and {namespace}/{multinode_template_name(config)}:"
+        f" {len(zones)} zones")
+    log("5. worker pool")
+    if keep_pool:
+        log("  kept (--keep-pool)")
+    else:
+        replace_pool(client, config["pool"], namespace, config["target"]["worker_tag"], template_name(config))
+    return password
+
+
 # --- Teardown ---------------------------------------------------------------------------
 
 def teardown(client, gcloud: Gcloud, config: dict, namespace: str) -> None:
@@ -329,28 +352,13 @@ def main() -> int:
             teardown(client, gcloud, config, args.namespace)
             return 0
 
-        log("1. service accounts")
-        ensure_service_accounts(gcloud, config)
-        log("2. YellowDog keyring")
-        password = ensure_credential(client, gcloud, config, args.rotate_key)
+        log(f"image {check_image(gcloud, config)}")
+        zones = usable_zones(gcloud, config)
+        password = apply(client, gcloud, config, args.namespace, zones, args.rotate_key, args.keep_pool)
         if password:
+            # Only here, once: not logged anywhere else or written to a file.
             log(f"  the keyring's password, which YellowDog can't show again. Save it in a password manager:\n"
                 f"    {password}")
-        log("3. firewall")
-        ensure_firewall(gcloud, config)
-        log("4. zones and templates")
-        log(f"  image {check_image(gcloud, config)}")
-        zones = usable_zones(gcloud, config)
-        RESOURCES.write_text(json.dumps(build_resources(zones, config, gcloud.project, args.namespace), indent=2) + "\n",
-                             encoding="utf-8")
-        yd_cli("resource", "create", "--namespace", args.namespace, str(RESOURCES))
-        log(f"  templates {args.namespace}/{template_name(config)} and {args.namespace}/"
-            f"{multinode_template_name(config)}: {len(zones)} zones")
-        log("5. worker pool")
-        if args.keep_pool:
-            log("  kept (--keep-pool)")
-        else:
-            replace_pool(client, config["pool"], args.namespace, config["target"]["worker_tag"], template_name(config))
     finally:
         client.close()
     log("\ndone. Next: python train.py --cloud gcp")

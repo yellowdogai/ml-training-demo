@@ -25,8 +25,8 @@ script put it. See [How switching clouds works](#how-switching-clouds-works).
 Set up one cloud or both. The steps below use AWS; [Or Google Cloud](#or-google-cloud)
 covers the other.
 
-`yd-training.ipynb` does the same in JupyterLab, with a live view of YellowDog finding a GPU
-(see [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab)).
+`yd-training.ipynb` does the same in JupyterLab, in either cloud, with a live view of
+YellowDog finding a GPU (see [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab)).
 
 On the GPU node, the task:
 
@@ -391,7 +391,7 @@ task drives over SSH. See [How the multi-node part works](#how-the-multi-node-pa
   to a `ping` round trip in the log.
 - **Allowed settings:** the same as a single-node run. `--nodes 2` can't be combined
   with `--sweep`, and needs `--device cuda` (the default).
-- **The notebook doesn't do multi-node runs.** Use `train.py` for them.
+- **In the notebook:** choose **2 nodes, close together** in step 4.
 
 The model is far too small to need two GPUs: this shows the mechanics, which are
 the same for a model that does.
@@ -461,12 +461,15 @@ publishes nothing, if any of these fail:
 
 ## The demo notebook, in JupyterLab
 
-`yd-training.ipynb` does the whole demo from your browser, with buttons: check, set up, train,
-see the results. It shows YellowDog searching the regions for a GPU, live, then uses the
-published model. The notebook runs on your laptop and needs no GPU. Instead of
-`configure.py` and `train.py`, you can use it from step 1 onwards. It is the AWS demo:
-it sets up AWS and trains with `--cloud aws`. It does single-node runs and sweeps; for
-multi-node runs, or Google Cloud, use `train.py`.
+`yd-training.ipynb` does the whole demo from your browser, with buttons: choose a cloud,
+check, set up, train, see the results. It shows YellowDog searching for a GPU, live, then
+uses the published model. The notebook runs on your laptop and needs no GPU. Instead of
+`configure.py`, `configure_gcp.py` and `train.py`, you can use it from step 1 onwards.
+
+It works in AWS or Google Cloud, with no default: step 1 asks which. The set-up steps are
+that cloud's (they do what `configure.py` or `configure_gcp.py` does), and training is
+the same in both, as `train.py --cloud` is. It does single-node runs, 2-node runs and
+sweeps.
 
 ### Start JupyterLab
 
@@ -489,48 +492,56 @@ actions need a button click.
 
 | Step | What you do | What happens |
 |---|---|---|
-| **1. Check** | Run the cell. Fix anything marked ❌ (the fix is shown next to it), then run it again | Checks `.env`, your AWS sign-in, the YellowDog CLI, your YellowDog key and your Hugging Face token |
-| **2. Set up** | Run the cell, read the plan and the yellow warnings, then click **Apply configuration** | Maps the usable regions and lists what will be created. Apply sets up the IAM user, keyring, templates and worker pool (about a minute). A new keyring's password is shown once: save it |
-| **3. Train** | Choose the epochs and seed, or keep the defaults, then click **Start training** | Starts one GPU in the first region with capacity. The view refreshes every 10 seconds: zones turn red as YellowDog finds them full, green where the GPU starts. About 10 minutes |
-| **4. Results** | Run the cell once step 3 says COMPLETED | Shows test RMSE, R², and the GPU and zone it trained on. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log |
-| **Optional: sweep** | Tick the variants, then click **Start sweep** | Trains each variant on its own GPU and ranks them. Each publishes to its own branch, not `main` |
-| **Optional: clean up** | Tick the box, then click **Remove everything** | Removes everything step 2 set up, as `configure.py --teardown` does |
+| **1. Choose a cloud** | Click **AWS** or **Google Cloud** | The steps after this use that cloud. To switch, click the other and run them again |
+| **2. Check** | Run the cell. Fix anything marked ❌ (the fix is shown next to it), then run it again | Checks `.env`, your sign-in to the cloud (the AWS CLI, or gcloud and the project), the YellowDog CLI, your YellowDog key and your Hugging Face token |
+| **3. Set up** | Run the cell, read the plan and the yellow warnings, then click **Apply configuration** | Lists the usable AWS regions (on a map) or Google Cloud zones, and what will be created. Apply sets it up as the cloud's setup script does, multi-node templates included (about a minute). A new keyring's password is shown once: save it |
+| **4. Train** | Choose the epochs, seed and **1 node** or **2 nodes, close together**, then click **Start training** | 1 node: starts one GPU in the first region or zone with capacity; the view shows zones turning red as YellowDog finds them full, green where the GPU starts. About 10 minutes. 2 nodes: starts a worker pool for the run, trains on both GPUs, then shuts the pool down. About 5 minutes |
+| **5. Results** | Run the cell once step 4 says COMPLETED | Shows test RMSE, R², the cloud, zone, GPU and number of nodes; for a 2-node run, the all-reduce latency and bandwidth between the nodes. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log |
+| **Optional: sweep** | Tick the variants, then click **Start sweep** | Trains each variant on its own GPU in the chosen cloud and ranks them. Each publishes to its own branch, not `main` |
+| **Optional: clean up** | Tick the box, then click **Remove everything** | Removes everything step 3 set up in the chosen cloud, as `configure.py --teardown` or `configure_gcp.py --teardown` does |
 
-- **Step 4 works on its own.** It shows the latest model published to `main`.
+- **Step 5 works on its own,** without choosing a cloud. It shows the latest model
+  published to `main`.
 - **Running variants side by side.** Set `max_nodes` under `[pool]` in
-  `yd-training.toml` to the number of variants, then click Apply in step 2 again.
+  `yd-training.toml` to the number of variants, then click Apply in step 3 again.
   Otherwise they run one after another.
-- **Costs.** Each run or variant starts a `g5.xlarge` for about 10 minutes, at about
-  $1.00 to $1.40 an hour on demand, depending on the region.
-- **Stopping the live view doesn't cancel the run.** Stopping step 3 (**Kernel >
+- **Costs.** Each run or variant starts a node for about 10 minutes: a `g5.xlarge` at
+  about $1.00 to $1.40 an hour on demand in AWS, depending on the region, or a
+  `g2-standard-8` at about $0.85 in Google Cloud. A 2-node run starts two, for about 5.
+- **Stopping the live view doesn't cancel the run.** Stopping step 4 (**Kernel >
   Interrupt**) only stops the view; the run carries on in the cloud. To cancel it,
-  use `yd wr cancel`.
+  use `yd wr cancel`. A 2-node run's worker pool then shuts itself down 15 minutes
+  after the run ends (`idle_pool_minutes` under `[multinode]`).
 
 ### Run it without JupyterLab
 
 There are three ways, from least to most code.
 
-**1. The command line.** `configure.py` is step 2 and `train.py` is step 3. `train.py`
-follows the run and prints the log link. `train.py --sweep` is the sweep:
+**1. The command line.** `configure.py` (or `configure_gcp.py`) is step 3 and `train.py`
+is step 4. `train.py` follows the run and prints the log link. `--nodes 2` is a 2-node
+run, and `--sweep` is the sweep:
 
 ```bash
 python configure.py
 python train.py --cloud aws
+python train.py --cloud aws --nodes 2
 python train.py --cloud aws --epochs 60 --sweep '[{"learning-rate": 0.0003}, {"hidden-sizes": [128, 128]}]'
 ```
 
 **2. The notebook, headless.** `nbconvert` runs the notebook without a browser.
-`DEMO_AUTO=1` clicks Apply and Start training for you, and `DEMO_SWEEP=1` also starts
-the sweep. Clean up is never automatic.
+`DEMO_CLOUD` chooses the cloud in step 1 (`aws` or `gcp`; it's required, as there's no
+default). `DEMO_AUTO=1` clicks Apply and Start training for you, `DEMO_NODES=2` makes
+that run a 2-node one, and `DEMO_SWEEP=1` also starts the sweep. Clean up is never
+automatic.
 
 ```bash
 # macOS or Linux
-DEMO_AUTO=1 jupyter nbconvert --to notebook --execute yd-training.ipynb --output yd-training-run.ipynb --ExecutePreprocessor.timeout=2400
+DEMO_CLOUD=aws DEMO_AUTO=1 jupyter nbconvert --to notebook --execute yd-training.ipynb --output yd-training-run.ipynb --ExecutePreprocessor.timeout=2400
 ```
 
 ```powershell
 # Windows PowerShell
-$env:DEMO_AUTO = "1"; jupyter nbconvert --to notebook --execute yd-training.ipynb --output yd-training-run.ipynb --ExecutePreprocessor.timeout=2400
+$env:DEMO_CLOUD = "aws"; $env:DEMO_AUTO = "1"; jupyter nbconvert --to notebook --execute yd-training.ipynb --output yd-training-run.ipynb --ExecutePreprocessor.timeout=2400
 ```
 
 - **It fails if any step fails,** including the training run, so it suits a scheduled
@@ -538,7 +549,7 @@ $env:DEMO_AUTO = "1"; jupyter nbconvert --to notebook --execute yd-training.ipyn
 - **Allow time:** the timeout covers the whole run, so allow at least 40 minutes.
 - **Output:** the outputs are saved in `yd-training-run.ipynb`.
 
-**3. Your own Python.** The notebook calls functions in `train.py` and `configure.py`,
+**3. Your own Python.** The notebook calls functions in `train.py`, `multinode.py` and the setup scripts,
 and a script can call them too:
 
 ```python
@@ -595,7 +606,7 @@ finally:
 
 - **No buttons, just text such as `Button(...)`:** the widgets extension isn't loaded.
   Check that `requirements.txt` is installed in the `.venv`, then restart JupyterLab.
-- **Step 3 stays at "looking for a GPU":** see [If no node starts](#if-no-node-starts).
+- **Step 4 stays at "looking for a GPU":** see [If no node starts](#if-no-node-starts).
   The table under the map shows each zone YellowDog tried, and why it failed.
 
 ## How the multi-region part works
