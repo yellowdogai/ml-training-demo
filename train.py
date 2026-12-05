@@ -81,6 +81,15 @@ TRAIN_OPTIONS = {
     "batch-size": int,
     "learning-rate": float,
     "hidden-sizes": list,
+    "train-seconds": int,
+}
+
+# --workload: how much a run trains. quick is the task's own defaults: a small model
+# that trains in seconds. busy keeps the GPU working for two minutes on any GPU, with
+# a wider model and as many epochs as fit, for a fuller picture in the nodes' GPU metrics.
+WORKLOADS = {
+    "quick": {},
+    "busy": {"train-seconds": 120, "hidden-sizes": [1024, 1024, 1024], "batch-size": 2048},
 }
 
 
@@ -150,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--nodes", type=int, default=1, choices=[1, 2],
         help="2 trains on two GPU nodes at once, in a pool made for the run from the cloud's multinode_template.",
+    )
+    parser.add_argument(
+        "--workload", choices=list(WORKLOADS), default="quick",
+        help="quick: a small model, trained in seconds. busy: a wider one, trained for 2 minutes. "
+        "--epochs, --seed and --sweep settings go on top.",
     )
     parser.add_argument("--epochs", type=int, help="Passed to task/train_model.py.")
     parser.add_argument("--seed", type=int, help="Passed to task/train_model.py.")
@@ -251,6 +265,7 @@ def task_states(client: PlatformClient, work_requirement_id: str) -> list[dict]:
             "status": task.status.name if task.status else "",
             "region": getattr(details, "region", None) or "",
             "source": getattr(details, "sourceName", None) or "",
+            "node_id": task.nodeId or "",
             "errors": [f"{e.errorType} exit {e.processExitCode}: {e.error}" for e in task.errors or []],
         })
     return sorted(states, key=lambda s: s["run"])
@@ -343,7 +358,8 @@ def main() -> int:
     if not args.hf_repo:
         parser.error("set HF_REPO in .env or pass --hf-repo")
     run_id = new_run_id()
-    base = {k: v for k, v in (("epochs", args.epochs), ("seed", args.seed)) if v is not None}
+    base = {**WORKLOADS[args.workload],
+            **{k: v for k, v in (("epochs", args.epochs), ("seed", args.seed)) if v is not None}}
     try:
         runs = plan_runs(run_id, base, args.sweep)
     except (ValueError, TypeError, AttributeError) as error:

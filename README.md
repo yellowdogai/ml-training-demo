@@ -163,6 +163,9 @@ idle_node_minutes = 5    # back to zero this long after the task
 [multinode]              # --nodes 2, in every cloud
 nodes = 2
 
+[metrics]                # performance monitoring on every node, in every cloud
+enabled = true           # false: no CPU, RAM or GPU metrics, and no GPU metrics script
+
 [aws]
 regions = [
   "eu-west-2",       # London
@@ -262,8 +265,10 @@ task is waiting:
 | Idle node shutdown | 5 minutes (`[pool] idle_node_minutes`) | Back to zero after the task |
 | Idle pool shutdown | **Disabled** | If left unset it defaults to 30 minutes, and an empty pool counts as idle, so the pool would shut down for good |
 | Node boot timeout | 15 minutes (`[pool] node_boot_minutes`) | The platform's default of 10 minutes is tight for a large GPU image |
+| Performance metrics, `metricsEnabled` | On (`[metrics] enabled`) | Each node's CPU, RAM and GPU use, for the notebook's chart |
 
-Each node runs `worker-userdata.sh` when it boots, which installs the YellowDog agent.
+Each node runs `worker-userdata.sh` when it boots, which installs the YellowDog agent
+and adds GPU metrics to the agent's own (see [GPU metrics](#gpu-metrics-on-every-node)).
 
 A pool copies its template and boot script when it is created. So each run of
 `configure.py` replaces the pool with a new one, which is how your changes take
@@ -340,6 +345,38 @@ log: https://huggingface.co/your-org/california-housing/blob/logs/logs/yd-traini
   metadata.
 - **Stopping `train.py` doesn't cancel the task.** Use `yd wr cancel` for that.
 
+### A busier workload: two minutes of training
+
+The model is small, so by default it trains in seconds and the GPU is barely seen at
+work in the [nodes' GPU metrics](#gpu-metrics-on-every-node). `--workload busy` keeps
+the GPU working for two minutes instead:
+
+```bash
+python train.py --cloud aws --workload busy
+python train.py --cloud aws --workload busy --nodes 2
+```
+
+- **What it changes:** a wider model (`hidden-sizes` 1024 × 1024 × 1024, `batch-size`
+  2048), trained for `train-seconds` 120: as many epochs as fit in two minutes, so it
+  lasts as long on any GPU. `--epochs` and `patience` don't apply; the best epoch on
+  validation is still the one kept and published.
+- **On two nodes,** each step all-reduces the wider model's gradients, about 8 MB,
+  across the link between the nodes, so the link is busier too.
+- **`--workload quick`**, the default, is the small model as before. Settings you give
+  go on top of either, and a sweep's on top of those.
+
+**What this looked like on AWS while writing this guide:** a busy 2-node run in
+us-east-1c trained for 1,298 epochs in 120 s and kept epoch 169 (test RMSE 0.530).
+Both nodes' metrics showed eight readings in a row at 97 to 98% GPU utilisation and
+89 to 97 W, from about 59 W idle, then dropped back as training ended. The whole run,
+boot included, took 6 minutes.
+
+- **Busy isn't flat out.** `nvidia-smi`'s utilisation is the share of time a GPU
+  kernel is running, not how much of the GPU each kernel uses. The A10G drew about
+  95 W, well short of its power limit, and the CPUs ran at about 86%: this model's kernels are
+  too small to fill the GPU, so launching them is the limit. A bigger model would
+  draw more power, not show a higher percentage.
+
 ### A sweep: several runs at once
 
 ```bash
@@ -360,8 +397,8 @@ top of the others, so `--epochs 60 --sweep ...` applies 60 epochs to all of them
 
   Each node then starts wherever YellowDog finds capacity, which can mean different
   regions for different runs. With `max_nodes = 1` the runs queue on one node.
-- **Allowed settings:** `epochs`, `seed`, `patience`, `batch-size`, `learning-rate` and
-  `hidden-sizes`.
+- **Allowed settings:** `epochs`, `seed`, `patience`, `batch-size`, `learning-rate`,
+  `hidden-sizes` and `train-seconds`.
 
 ### Multi-node: one run on two GPUs, placed close together
 
@@ -495,8 +532,8 @@ actions need a button click.
 | **1. Choose a cloud** | Click **AWS** or **Google Cloud** | The steps after this use that cloud. To switch, click the other and run them again |
 | **2. Check** | Run the cell. Fix anything marked ❌ (the fix is shown next to it), then run it again | Checks `.env`, your sign-in to the cloud (the AWS CLI, or gcloud and the project), the YellowDog CLI, your YellowDog key and your Hugging Face token |
 | **3. Set up** | Run the cell, read the plan and the yellow warnings, then click **Apply configuration** | Lists the usable AWS regions (on a map) or Google Cloud zones, and what will be created. Apply sets it up as the cloud's setup script does, multi-node templates included (about a minute). A new keyring's password is shown once: save it |
-| **4. Train** | Choose the epochs, seed and **1 node** or **2 nodes, close together**, then click **Start training** | 1 node: starts one GPU in the first region or zone with capacity; the view shows zones turning red as YellowDog finds them full, green where the GPU starts. About 10 minutes. 2 nodes: starts a worker pool for the run, trains on both GPUs, then shuts the pool down. About 5 minutes |
-| **5. Results** | Run the cell once step 4 says COMPLETED | Shows test RMSE, R², the cloud, zone, GPU and number of nodes; for a 2-node run, the all-reduce latency and bandwidth between the nodes. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log |
+| **4. Train** | Choose the epochs, seed, **1 node** or **2 nodes, close together**, and a **Quick** or **Busy** workload (2 minutes of training, for a fuller GPU chart in step 5), then click **Start training** | 1 node: starts one GPU in the first region or zone with capacity; the view shows zones turning red as YellowDog finds them full, green where the GPU starts. About 10 minutes. 2 nodes: starts a worker pool for the run, trains on both GPUs, then shuts the pool down. About 5 minutes |
+| **5. Results** | Run the cell once step 4 says COMPLETED | Shows test RMSE, R², the cloud, zone, GPU and number of nodes; for a 2-node run, the all-reduce latency and bandwidth between the nodes. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log, and charts each node's GPU and CPU use during the run, from YellowDog's metrics |
 | **Optional: sweep** | Tick the variants, then click **Start sweep** | Trains each variant on its own GPU in the chosen cloud and ranks them. Each publishes to its own branch, not `main` |
 | **Optional: clean up** | Tick the box, then click **Remove everything** | Removes everything step 3 set up in the chosen cloud, as `configure.py --teardown` or `configure_gcp.py --teardown` does |
 
@@ -531,7 +568,8 @@ python train.py --cloud aws --epochs 60 --sweep '[{"learning-rate": 0.0003}, {"h
 **2. The notebook, headless.** `nbconvert` runs the notebook without a browser.
 `DEMO_CLOUD` chooses the cloud in step 1 (`aws` or `gcp`; it's required, as there's no
 default). `DEMO_AUTO=1` clicks Apply and Start training for you, `DEMO_NODES=2` makes
-that run a 2-node one, and `DEMO_SWEEP=1` also starts the sweep. Clean up is never
+that run a 2-node one, `DEMO_WORKLOAD=busy` makes it train for 2 minutes, and
+`DEMO_SWEEP=1` also starts the sweep. Clean up is never
 automatic.
 
 ```bash
@@ -704,6 +742,81 @@ with its name: a setup script, the YellowDog CLI, or the portal. `train.py --clo
    - on Google Cloud, the `yd-training-nodes` firewall rule admits traffic only from
      VMs running as the node service account, and only to them.
 
+## GPU metrics on every node
+
+Every pool, single-node or multi-node and in either cloud, has YellowDog's performance
+metrics turned on (`metricsEnabled`), unless you turn them off (see
+[Turning monitoring off](#turning-monitoring-off) below). The YellowDog agent on each node then runs a
+metrics script every 15 seconds, and sends each `<name> <value>` line it prints to
+YellowDog. The agent's own script reports CPU and RAM. `worker-userdata.sh` keeps it,
+as `metrics-stock.sh`, and puts a script in its place that also reports the GPUs,
+from `nvidia-smi`:
+
+| Metric | What it is |
+|---|---|
+| `cpu-utilization-percentage`, `ram-utilization-percentage` | The agent's own |
+| `gpu-utilization-percentage` | How busy the GPUs are, averaged over the node's GPUs and four samples a quarter of a second apart |
+| `gpu-memory-utilization-percentage` | GPU memory in use, averaged the same way |
+| `gpu-power-watts` | The node's GPUs' power draw, in total |
+| `gpu-temperature-celsius` | The GPUs' average temperature |
+| `gpu-count` | The GPUs `nvidia-smi` reported |
+| `gpu0-utilization-percentage`, `gpu0-memory-utilization-percentage`, ... | One per GPU, only on a node with more than one |
+
+- **On a 2-node run,** both nodes report, so you can see the secondary's GPU at work
+  too, though only the main node has a worker.
+- **A reading the GPU doesn't support** (`[N/A]`) is left out rather than sent as 0.
+  A node without a GPU, or whose GPU doesn't answer, reports only CPU and RAM.
+- **To add your own,** print more lines from the script in `worker-userdata.sh`. Names
+  follow YellowDog's rules: lowercase letters, digits, `-` and `_`, up to 60 characters.
+- **The standing pools get it** when the setup script (or Apply in the notebook)
+  replaces them. A multi-node run's pool always has it, since it is made per run.
+- **Reading them back.** Each node's metrics are a *track* in YellowDog, tagged with
+  its `node-id`, `instance-id`, `region` and `instance-type`. The Python SDK has no
+  call for them, but the REST API does, with the same `yd-key` authentication:
+  - `GET /metrics/tracks?namespaces=yd-training` lists the tracks;
+  - `GET /metrics/tracks/{track id}/measurements?metrics=gpu-utilization-percentage&timestamp.min=...&timestamp.max=...`
+    returns averages over time for each metric named (repeat `metrics=`), ISO 8601
+    times, at least a second apart. Times without a reading come back with an
+    `averageValue` of null.
+
+  `node_metrics.py` does both, and step 5 of the notebook charts the results: each
+  node of the run, main and secondary, by GPU utilisation, GPU memory, GPU power and
+  CPU. The readings arrive in batches, so the last minute of a run can take a minute
+  to appear; the chart has a Refresh button.
+
+**What this looked like on AWS while writing this guide:** a 2-node run in
+us-east-1 sent a reading every 15 seconds from both nodes. During the short training,
+the GPUs reached 50% and 100% utilisation, about 3% of their memory and 62 to 66 W,
+from about 59 W idle. Training this small model takes about 15 seconds, so only a
+reading or two catches it.
+
+### Turning monitoring off
+
+Performance monitoring is optional, and on by default. To turn it off, set this in
+`yd-training.toml`:
+
+```toml
+[metrics]
+enabled = false
+```
+
+With it off, pools are made with `metricsEnabled` false, and `worker-userdata.sh`'s
+GPU metrics part (between its `# >>> yd-training metrics` and
+`# <<< yd-training metrics` lines) is left out of the boot script, so nodes send
+nothing and the agent's own metrics script is left as it was. Step 5 of the notebook
+says monitoring is off in place of the chart. Training is unaffected.
+
+The setting is read each time a pool is made:
+
+- **Multi-node runs** (`--nodes 2`) pick it up on the next run, since each run makes
+  its own pool.
+- **The standing single-node pools** pick it up when you re-run the cloud's setup
+  script (`python configure.py` or `python configure_gcp.py`), or click Apply in the
+  notebook, which replaces the pool.
+
+Leaving the setting out is the same as `enabled = true`. Anything other than `true`
+or `false` stops the scripts with an error.
+
 ## What's in here
 
 ```
@@ -712,13 +825,15 @@ configure.py         step 2, AWS: AWS and YellowDog, from yd-training.toml's [aw
 configure_gcp.py     step 2, Google Cloud: GCP and YellowDog, from [gcp]; --teardown removes it
 train.py             step 3: submits the training task (or a sweep, or --nodes 2) to --cloud, and follows it
 multinode.py         train.py --nodes 2: the run's pool, node types and node actions
+node_metrics.py      reads nodes' CPU, RAM and GPU metrics back from YellowDog, for the notebook's chart
 yd-training.ipynb    the whole demo in JupyterLab, with buttons and a live view of the region search
 yd_training_ui.py    the notebook's buttons and views
 yd-training.toml     [clouds.*]: what train.py uses in each cloud; [pool] and [multinode]: run
-                     settings; [aws] and [gcp]: what the setup scripts make
+                     settings; [metrics]: performance monitoring on or off; [aws] and [gcp]:
+                     what the setup scripts make
 aws-policy.json      what YellowDog may do in your AWS account
-worker-userdata.sh   node boot script: installs the YellowDog agent
-yd_common.py         settings from .env and [clouds.*], and the YellowDog client
+worker-userdata.sh   node boot script: installs the YellowDog agent, and its GPU metrics script
+yd_common.py         settings from .env, [clouds.*] and [metrics], and the YellowDog client
 task/                what runs on the node:
   run_task.sh          installs uv, Python and PyTorch, trains, checks, pushes the log;
                        multi-node: drives the secondary over SSH, torchrun on both
@@ -729,7 +844,8 @@ task/                what runs on the node:
   tabular_model.py     the model, and saving and loading it
   predict.py           predict from Hugging Face or a local directory
 dataset/             the California Housing dataset, as scikit-learn distributes it
-tests/               the scripts against stubs; no accounts needed
+tests/               the scripts against stubs, and the GPU metrics script against a stand-in
+                     nvidia-smi; no accounts needed
 ```
 
 ## If no node starts

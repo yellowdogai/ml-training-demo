@@ -6,6 +6,7 @@ it also runs on a laptop. Omit --hf-repo to train without publishing.
 
 import argparse
 import copy
+import itertools
 import json
 import os
 import sys
@@ -45,6 +46,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--archive", type=Path, help="The dataset archive, if already here; else the checkout's or the Hub's.")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--patience", type=int, default=15, help="Stop after this many epochs with no improvement.")
+    parser.add_argument(
+        "--train-seconds", type=int, default=0,
+        help="Train for this long instead: as many epochs as fit, ignoring --epochs and --patience. "
+        "The best epoch on validation is still the one kept.",
+    )
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--hidden-sizes", type=int, nargs="+", default=[64, 64])
@@ -130,7 +136,11 @@ def train(args: argparse.Namespace, x_train, y_train, x_val, y_val) -> tuple[Tab
     scaled_target = (y_train - model.y_mean) / model.y_std
 
     best_rmse, best_state, best_epoch = float("inf"), None, 0
-    for epoch in range(1, args.epochs + 1):
+    # Timed: as many epochs as fit, the same on every GPU, so the run lasts as long
+    # wherever it lands. Rank 0's clock decides, so every rank stops on the same epoch.
+    deadline = time.monotonic() + args.train_seconds if args.train_seconds > 0 else None
+    next_report = time.monotonic()  # timed runs report every 10 s, not every one of many epochs
+    for epoch in itertools.count(1) if deadline else range(1, args.epochs + 1):
         trained.train()
         # Every rank shuffles alike, having been seeded alike, and takes its own share of
         # each batch: a step still learns from batch_size rows in all.
@@ -146,17 +156,23 @@ def train(args: argparse.Namespace, x_train, y_train, x_val, y_val) -> tuple[Tab
         model.eval()
         with torch.no_grad():
             val_rmse = rmse(model(x_val), y_val)
+        out_of_time = deadline is not None and time.monotonic() >= deadline
         if world > 1:
             # Rank 0 decides when to stop, so every rank stops on the same epoch.
-            decided = torch.tensor([val_rmse], device=x_train.device)
+            decided = torch.tensor([val_rmse, float(out_of_time)], device=x_train.device)
             dist.broadcast(decided, 0)
-            val_rmse = decided.item()
-        if rank == 0:
+            val_rmse, out_of_time = decided[0].item(), bool(decided[1].item())
+        if rank == 0 and (not deadline or out_of_time or time.monotonic() >= next_report):
             print(f"epoch {epoch:3d}  val_rmse {val_rmse:.4f}", flush=True)
+            next_report = time.monotonic() + 10
 
         if val_rmse < best_rmse:
             best_rmse, best_state, best_epoch = val_rmse, copy.deepcopy(model.state_dict()), epoch
-        elif epoch - best_epoch >= args.patience:
+        if out_of_time:
+            if rank == 0:
+                print(f"trained for {args.train_seconds} s: {epoch} epochs, the best was epoch {best_epoch}", flush=True)
+            break
+        if not deadline and epoch - best_epoch >= args.patience:
             if rank == 0:
                 print(f"no improvement for {args.patience} epochs, stopping", flush=True)
             break
@@ -345,6 +361,7 @@ def main() -> int:
         "peak_gpu_memory_mb": round(torch.cuda.max_memory_allocated(device) / 2**20, 1) if gpu_name else None,
         "torch_version": torch.__version__,
         "best_epoch": best_epoch,
+        "train_seconds_setting": args.train_seconds or None,
         "train_seconds": round(train_seconds, 1),
         "rows": {"train": len(x_train), "validation": len(x_val), "test": len(x_test)},
         "test_rmse": rmse(prediction, y_test),

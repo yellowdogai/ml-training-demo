@@ -39,7 +39,7 @@ from yellowdog_client.model import (
     WorkerPoolNodeConfiguration,
 )
 
-from yd_common import load_toml
+from yd_common import load_toml, metrics_enabled, node_user_data
 
 HERE = Path(__file__).resolve().parent
 USER_DATA = HERE / "worker-userdata.sh"
@@ -153,8 +153,11 @@ def worker_tag(cloud: dict, run_id: str) -> str:
     return f"{cloud['worker_tag']}-{run_id.removeprefix('yd-training-')}"
 
 
-def build_pool_request(settings: dict, cloud: dict, namespace: str, run_id: str, template_id: str, keys: RunKeys):
-    """The same for every cloud: the template supplies the sources, placement and image."""
+def build_pool_request(settings: dict, cloud: dict, namespace: str, run_id: str, template_id: str, keys: RunKeys,
+                       metrics: bool | None = None):
+    """The same for every cloud: the template supplies the sources, placement and image.
+    metrics is yd-training.toml's [metrics] enabled when not given."""
+    metrics = metrics_enabled() if metrics is None else metrics
     nodes = settings["nodes"]
     usage = ComputeRequirementTemplateUsage(
         templateId=template_id,
@@ -163,7 +166,7 @@ def build_pool_request(settings: dict, cloud: dict, namespace: str, run_id: str,
         requirementTag=worker_tag(cloud, run_id),
         # All at once: the template's sources ask for every node or none, so they share a placement.
         targetInstanceCount=nodes,
-        userData=(USER_DATA.read_text(encoding="utf-8") + USER_DATA_EXTRA).replace("\r\n", "\n"),
+        userData=node_user_data(USER_DATA, metrics) + USER_DATA_EXTRA.replace("\r\n", "\n"),
     )
     properties = ProvisionedWorkerPoolProperties(
         # None by default: node actions create main's one worker after the link is up.
@@ -178,6 +181,8 @@ def build_pool_request(settings: dict, cloud: dict, namespace: str, run_id: str,
         idlePoolShutdown=AutoShutdown(enabled=True, timeout=timedelta(minutes=settings["idle_pool_minutes"])),
         workerTag=worker_tag(cloud, run_id),
         nodeConfiguration=node_configuration(keys, nodes),
+        # Every node's CPU, RAM and GPU use, from the metrics script worker-userdata.sh installs.
+        metricsEnabled=metrics,
     )
     return usage, properties
 

@@ -8,8 +8,8 @@ they only use the YellowDog names in the cloud's [clouds.<name>] entry.
 Nothing that costs money or changes an account happens without a button click. For a
 headless run (jupyter nbconvert --execute), set DEMO_CLOUD to aws or gcp, and
 DEMO_AUTO=1 to click Apply and Start training automatically; DEMO_NODES=2 makes that
-training run multi-node, and DEMO_SWEEP=1 also starts the sweep. Clean up is never
-automatic.
+training run multi-node, DEMO_WORKLOAD=busy makes it train for 2 minutes, and
+DEMO_SWEEP=1 also starts the sweep. Clean up is never automatic.
 """
 
 import os
@@ -23,6 +23,7 @@ from html import escape  # values from the clouds, YellowDog and Hugging Face go
 import shutil
 import sys
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as CallTimeout
 from pathlib import Path
@@ -36,8 +37,9 @@ from IPython.display import HTML, Markdown, display
 import configure
 import configure_gcp
 import multinode
+import node_metrics
 import train
-from yd_common import NAMESPACE, clouds, make_client  # also loads .env
+from yd_common import NAMESPACE, clouds, make_client, metrics_enabled  # also loads .env
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "task"))
@@ -47,6 +49,7 @@ AUTO = os.environ.get("DEMO_AUTO") == "1"
 AUTO_SWEEP = os.environ.get("DEMO_SWEEP") == "1"
 AUTO_CLOUD = os.environ.get("DEMO_CLOUD") or None
 AUTO_NODES = int(os.environ.get("DEMO_NODES") or 1)
+AUTO_WORKLOAD = os.environ.get("DEMO_WORKLOAD") or "quick"
 POLL_SECONDS = 10
 CALL_TIMEOUT = 30  # the SDK's requests have no timeout; a stalled one must not freeze the view
 
@@ -82,7 +85,8 @@ REGION_PLACES = {
     "asia-northeast1": ("Tokyo", 35.7, 139.7), "asia-southeast1": ("Singapore", 1.4, 103.8),
 }
 
-_state = {"cloud": None, "run": None, "runs": []}
+# "nodes": the step 4 run's nodes and when it ran, for the GPU chart in step 5.
+_state = {"cloud": None, "run": None, "runs": [], "nodes": None}
 _calls = ThreadPoolExecutor(max_workers=4)
 
 
@@ -580,7 +584,7 @@ def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML,
         client.close()
 
 
-def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1) -> bool:
+def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1, record_nodes: bool = False) -> bool:
     """Submit runs to the chosen cloud, show them live, then report each one's outcome.
 
     As train.py does: the cloud's [clouds.<name>] entry says where the task goes, and a
@@ -594,6 +598,7 @@ def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1) 
     requirement, tasks = train.build_work_requirement(options, name, runs, os.environ["HF_TOKEN"])
     client = make_client()
     pool_id, finished = None, False
+    started = datetime.now(timezone.utc)
     try:
         if multinode_settings:
             header.value = "Starting a worker pool for this run..."
@@ -606,6 +611,10 @@ def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1) 
         status = _watch(requirement_id, view, header, options.worker_tag)
         finished = True
         states = {s["run"]: s for s in train.task_states(client, requirement_id)}
+        if record_nodes:
+            _state["nodes"] = {"nodes": node_metrics.run_nodes(client, pool_id, [s["node_id"] for s in states.values()
+                                                                                if s.get("node_id")]),
+                               "start": started, "end": datetime.now(timezone.utc), "run_id": runs[0].run_id}
     finally:
         if pool_id and (finished or "requirement_id" not in locals()):
             multinode.shutdown(client, pool_id)
@@ -649,27 +658,41 @@ def start_training() -> None:
                            layout=widgets.Layout(width="200px"))
     nodes = widgets.ToggleButtons(options=[("1 node", 1), ("2 nodes, close together", 2)], value=AUTO_NODES,
                                   description="Nodes", style={"description_width": "80px", "button_width": "190px"})
+    workload = widgets.ToggleButtons(options=[("Quick: seconds", "quick"), ("Busy: 2 minutes", "busy")],
+                                     value=AUTO_WORKLOAD, description="Workload",
+                                     tooltips=["The small model, trained in seconds",
+                                               "A wider model, trained for 2 minutes: a fuller GPU chart in step 5"],
+                                     style={"description_width": "80px", "button_width": "190px"})
     plan = widgets.HTML()
     button = _button("Start training")
     display(widgets.HTML(f"<b>1.</b> Choose the settings (the defaults are fine). Training runs in <b>{_label()}</b>:"),
-            epochs, seed, nodes, plan)
+            epochs, seed, nodes, workload, plan)
 
     def describe(_=None):
         machine = _machine(config)
+        busy = workload.value == "busy"
+        epochs.disabled = busy  # a timed run trains for as many epochs as fit
+        training = (f"train a wider model ({' × '.join(map(str, train.WORKLOADS['busy']['hidden-sizes']))}) for "
+                    f"<b>{train.WORKLOADS['busy']['train-seconds'] // 60} minutes</b>, as many epochs as fit, so the GPU "
+                    "chart in step 5 shows it at work" if busy else "train the small model, which takes seconds")
         if nodes.value == 1:
             what = (f"• start <b>one {machine}</b> in the first {'region' if _cloud() == 'aws' else 'zone'} with "
                     f"capacity, {setup['price']} an hour on demand;<br>"
-                    "• take about <b>10 minutes</b>: ~4 to boot, ~2 to train, then 5 idle before it's terminated;<br>")
+                    f"• {training};<br>"
+                    f"• take about <b>{12 if busy else 10} minutes</b>: ~4 to boot, ~{4 if busy else 2} to set up and "
+                    "train, then 5 idle before it's terminated;<br>")
         else:
             what = (f"• start a worker pool for this run: <b>two {machine}</b> in one zone, placed close together, "
                     f"or none, {setup['price']} an hour each;<br>"
-                    "• train one model on both GPUs at once, and measure the link between them;<br>"
-                    "• take about <b>5 minutes</b>, then shut the pool down;<br>")
+                    "• measure the link between the nodes, then " + training.replace("train ", "train one ", 1)
+                    + " on both GPUs at once;<br>"
+                    f"• take about <b>{7 if busy else 5} minutes</b>, then shut the pool down;<br>")
         plan.value = _box("info", "Clicking Start training will:", what +
                           f"• publish the model to <b>{escape(os.environ.get('HF_REPO') or '?')}</b> on Hugging Face, "
                           "replacing the one on main.").data
 
     nodes.observe(describe, names="value")
+    workload.observe(describe, names="value")
     describe()
     area = widgets.Output()
     display(widgets.HTML("<b>2.</b> Click to start. The view below updates every 10 seconds until the run ends."),
@@ -677,9 +700,12 @@ def start_training() -> None:
 
     def start(_):
         button.disabled, button.description = True, "Training..."
-        run = train.plan_runs(train.new_run_id(), {"epochs": epochs.value, "seed": seed.value})[0]
-        _state["run"] = run
-        if not _start([run], button, "Train again", nodes=nodes.value) and AUTO:
+        settings = {**train.WORKLOADS[workload.value], "seed": seed.value}
+        if workload.value == "quick":
+            settings["epochs"] = epochs.value
+        run = train.plan_runs(train.new_run_id(), settings)[0]
+        _state["run"], _state["nodes"] = run, None
+        if not _start([run], button, "Train again", nodes=nodes.value, record_nodes=True) and AUTO:
             raise RuntimeError(f"run {run.run_id} failed: see its log above")
 
     start = _guarded(start, button, "Try again", area)
@@ -765,8 +791,64 @@ def results() -> None:
     accordion = widgets.Accordion(children=[log])
     accordion.set_title(0, "The run's log (click to open)")
     display(accordion)
+    _gpu_chart()
     display(_box("info", "Serve it:", "model.onnx is self-contained, so any KServe v2 server (Triton, MLServer) can serve it. "
                  "See the model card on Hugging Face for a request body."))
+
+
+def _gpu_chart() -> None:
+    """Each node's GPU and CPU use during the step 4 run, from YellowDog's metrics.
+
+    The nodes' agents send their readings in batches, so the last minute of a run can
+    arrive after it ends: the Refresh button reads them again.
+    """
+    recorded = _state["nodes"]
+    display(Markdown("### GPU use on each node"))
+    if not metrics_enabled():
+        display(_box("info", "Performance monitoring is off.",
+                     "<code>yd-training.toml</code> has <code>[metrics] enabled = false</code>, so the nodes send no "
+                     "CPU, RAM or GPU readings. Set it to true and re-run the setup (Apply in step 2) to see them."))
+        return
+    if not recorded or not recorded["nodes"]:
+        display(_box("info", "Train in step 4 to see each node's GPU use here.",
+                     "The chart shows the run this notebook started, from the metrics YellowDog's agent "
+                     "collects on every node (see the README's GPU metrics section)."))
+        return
+    chart, refresh = widgets.Output(), _button("Refresh", style="", width="120px")
+
+    def draw(_=None):
+        with chart:
+            chart.clear_output(wait=True)
+            try:
+                rows = node_metrics.measurements(NAMESPACE, recorded["nodes"], recorded["start"],
+                                                 datetime.now(timezone.utc))
+            except Exception as error:
+                display(_box("warn", "Couldn't read the metrics from YellowDog:", escape(str(error)[:300])))
+                return
+            if not rows:
+                display(_box("info", "No readings yet.", "The nodes send them every minute or so: click Refresh shortly."))
+                return
+            frame = pd.DataFrame(rows)
+            frame["node"] = frame["role"] + " (" + frame["node"].str[-6:] + ")"
+            frame["measure"] = frame["metric"].map(node_metrics.GPU_METRICS)
+            frame["time"] = frame["time"].dt.tz_convert(None)
+            fig = px.line(frame, x="time", y="value", color="node", facet_row="measure", markers=True,
+                          category_orders={"measure": list(node_metrics.GPU_METRICS.values())},
+                          title=f"Run {recorded['run_id']}: a reading every 15 seconds from each node (times UTC)")
+            fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
+            fig.update_yaxes(matches=None, title_text="", rangemode="tozero")
+            fig.add_vrect(x0=recorded["start"].astimezone(timezone.utc).replace(tzinfo=None),
+                          x1=recorded["end"].astimezone(timezone.utc).replace(tzinfo=None),
+                          fillcolor="#4c78a8", opacity=0.06, line_width=0)
+            fig.update_layout(height=170 * len(node_metrics.GPU_METRICS) + 80, legend_title_text="")
+            fig.show()
+            display(HTML("<p style='color:#666'>The shaded span is the run, from Start training to COMPLETED; "
+                         "the node may have booted before it. Training this small model takes seconds, "
+                         "so only a reading or two catches the GPU busy.</p>"))
+
+    refresh.on_click(_guarded(draw, refresh, "Refresh", chart))
+    display(refresh, chart)
+    draw()
 
 
 # --- Optional: sweep --------------------------------------------------------------------

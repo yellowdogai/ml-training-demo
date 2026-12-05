@@ -190,6 +190,22 @@ class WorkerPoolTest(unittest.TestCase):
         self.assertNotIn("rclone", usage.userData)
         self.assertNotIn("sed -i -e", usage.userData)
 
+    def test_nodes_report_metrics(self):
+        _, properties = self.request()
+        self.assertTrue(properties.metricsEnabled)
+
+    def test_metrics_follow_the_setting_and_off_leaves_out_the_gpu_script(self):
+        with mock.patch("configure.metrics_enabled", return_value=False):
+            usage, properties = self.request()
+        self.assertFalse(properties.metricsEnabled)
+        self.assertNotIn("YD_METRICS", usage.userData)
+        self.assertNotIn("yd-training metrics", usage.userData)
+        self.assertIn("node ready", usage.userData)
+        with mock.patch("configure.metrics_enabled", return_value=True):
+            usage, properties = self.request()
+        self.assertTrue(properties.metricsEnabled)
+        self.assertIn("YD_METRICS", usage.userData)
+
 
 class PolicyTest(unittest.TestCase):
     def test_instances_are_only_launched_and_managed_with_the_project_tag(self):

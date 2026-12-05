@@ -127,6 +127,18 @@ class SubmitTaskTest(unittest.TestCase):
         requirement = client.work_client.add_work_requirement.call_args.args[0]
         self.assertFalse(requirement.taskGroups[0].finishIfAnyTaskFailed, "one failed run must not stop the rest")
 
+    def test_the_busy_workload_trains_a_wider_model_for_two_minutes(self):
+        client = stub_client([work_requirement(WorkRequirementStatus.COMPLETED)])
+        with mock.patch("builtins.print"):
+            self.assertEqual(self.run_main(client, "--workload", "busy", "--seed", "7"), 0)
+        task = client.work_client.add_tasks_to_task_group_by_id.call_args.args[1][0]
+        self.assertEqual(task.environment["TRAIN_ARGS"],
+                         "--train-seconds 120 --hidden-sizes 1024 1024 1024 --batch-size 2048 --seed 7")
+
+    def test_the_quick_workload_is_the_task_s_own_defaults(self):
+        self.assertEqual(submit_task.WORKLOADS["quick"], {})
+        self.assertEqual(submit_task.default_options().workload, "quick")
+
     def test_settings_that_could_inject_shell_are_refused(self):
         for bad in ({"epochs": "3; reboot"}, {"hidden-sizes": ["64"]}, {"unknown": 1}, {"seed": True}):
             with self.assertRaises(ValueError):

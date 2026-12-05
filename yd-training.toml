@@ -3,6 +3,7 @@
 #   [clouds.*]   what train.py --cloud uses: YellowDog names only
 #   [pool]       single-node runs, the same in every cloud
 #   [multinode]  train.py --nodes 2, the same in every cloud
+#   [metrics]    performance monitoring on every node, in every cloud
 #   [aws]        what configure.py sets up in AWS
 #   [gcp]        what configure_gcp.py sets up in Google Cloud
 
@@ -45,6 +46,15 @@ node_boot_minutes = 15   # a node that hasn't registered by then counts as faile
 nodes = 2
 idle_pool_minutes = 15   # the run's pool shuts itself down after this long idle, if train.py isn't following it
 node_boot_minutes = 20
+
+# --- Performance monitoring: every node, in every cloud ------------------------------
+#
+# On, every node sends YellowDog its CPU, RAM and GPU use every 15 seconds, and step 5
+# of the notebook charts it. Off, pools are made without metrics and nodes don't
+# install the GPU metrics script. A standing pool picks up a change when its setup
+# script (or Apply in the notebook) replaces it; multi-node runs pick it up at once.
+[metrics]
+enabled = true
 
 # --- AWS: python configure.py ---------------------------------------------------------
 [aws]

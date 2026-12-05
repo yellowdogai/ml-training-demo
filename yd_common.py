@@ -1,6 +1,7 @@
 """What the scripts share: settings from .env and yd-training.toml, and the platform client."""
 
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -21,6 +22,26 @@ CONFIG = Path(__file__).resolve().parent / "yd-training.toml"
 
 def load_toml(path: Path = CONFIG) -> dict:
     return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def metrics_enabled(path: Path = CONFIG) -> bool:
+    """yd-training.toml's [metrics] enabled: performance monitoring on every node. On unless set false."""
+    value = load_toml(path).get("metrics", {}).get("enabled", True)
+    if not isinstance(value, bool):
+        raise SystemExit(f"[metrics] enabled in {path.name} must be true or false, not {value!r}")
+    return value
+
+
+# The part of worker-userdata.sh that installs the GPU metrics script, between these lines.
+METRICS_BLOCK = re.compile(r"^# >>> yd-training metrics\n.*?^# <<< yd-training metrics\n", re.S | re.M)
+
+
+def node_user_data(script: Path, metrics: bool) -> str:
+    """A node's boot script, with LF line endings; without the metrics part when monitoring is off."""
+    text = script.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if not METRICS_BLOCK.search(text):
+        raise RuntimeError(f"{script.name} has lost its '# >>> yd-training metrics' block")
+    return text if metrics else METRICS_BLOCK.sub("", text)
 
 
 def clouds(path: Path = CONFIG) -> dict[str, dict]:

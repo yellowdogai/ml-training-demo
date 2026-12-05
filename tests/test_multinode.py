@@ -111,6 +111,20 @@ class PoolTest(unittest.TestCase):
         self.assertIn("usermod -s /bin/bash -p '*' yd-agent", user_data)
         self.assertNotIn("\r", user_data)
 
+    def test_every_node_reports_metrics_with_the_gpu_script(self):
+        body = pool_json()
+        self.assertTrue(body["provisionedProperties"]["metricsEnabled"])
+        self.assertIn("gpu-utilization-percentage", body["requirementTemplateUsage"]["userData"])
+
+    def test_with_metrics_off_the_pool_has_none_and_no_gpu_script(self):
+        keys = multinode.RunKeys("PRIVATE", "ssh-ed25519 CLIENT", "HOSTPRIVATE", "ssh-ed25519 HOST")
+        usage, properties = multinode.build_pool_request(SETTINGS, TARGET, "ns", RUN_ID, "ydid:crt:1", keys,
+                                                         metrics=False)
+        self.assertFalse(properties.metricsEnabled)
+        self.assertNotIn("gpu-utilization-percentage", usage.userData)
+        self.assertIn("node ready", usage.userData)
+        self.assertIn("usermod -s /bin/bash", usage.userData, "the multi-node part stays")
+
     def test_provision_looks_up_the_cloud_s_template_by_name(self):
         client = mock.MagicMock()
         client.compute_client.get_compute_requirement_template_by_name.return_value = mock.Mock(
@@ -298,3 +312,22 @@ class TeardownTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MetricsSettingTest(unittest.TestCase):
+    def enabled(self, text: str):
+        with mock.patch.object(Path, "read_text", return_value=text):
+            return yd_common.metrics_enabled(Path("yd-training.toml"))
+
+    def test_on_unless_set_false(self):
+        self.assertTrue(self.enabled(""))
+        self.assertTrue(self.enabled("[metrics]\n"))
+        self.assertTrue(self.enabled("[metrics]\nenabled = true\n"))
+        self.assertFalse(self.enabled("[metrics]\nenabled = false\n"))
+
+    def test_anything_but_a_boolean_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.enabled('[metrics]\nenabled = "no"\n')
+
+    def test_the_shipped_setting_is_on(self):
+        self.assertIs(yd_common.metrics_enabled(), True)

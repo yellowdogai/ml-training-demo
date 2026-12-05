@@ -51,7 +51,7 @@ from yellowdog_client.model import (
     WorkerPoolSearch,
 )
 
-from yd_common import CONFIG, NAMESPACE, cloud, load_toml, make_client, missing_env
+from yd_common import CONFIG, NAMESPACE, cloud, load_toml, make_client, metrics_enabled, missing_env, node_user_data
 
 HERE = Path(__file__).resolve().parent
 POLICY = HERE / "aws-policy.json"
@@ -490,16 +490,19 @@ def pool_sources(client, namespace: str, worker_tag: str) -> list[dict]:
     return rows
 
 
-def build_pool_request(pool: dict, namespace: str, worker_tag: str, template_id: str, name: str):
+def build_pool_request(pool: dict, namespace: str, worker_tag: str, template_id: str, name: str,
+                       metrics: bool | None = None):
     """A scale-to-zero pool for single-node runs: the same in every cloud, since the
-    template supplies the sources and the image. pool is yd-training.toml's [pool]."""
+    template supplies the sources and the image. pool is yd-training.toml's [pool];
+    metrics, its [metrics] enabled when not given."""
+    metrics = metrics_enabled() if metrics is None else metrics
     usage = ComputeRequirementTemplateUsage(
         templateId=template_id,
         requirementName=name,
         requirementNamespace=namespace,
         requirementTag=worker_tag,
         targetInstanceCount=0,
-        userData=USER_DATA.read_text(encoding="utf-8").replace("\r\n", "\n"),
+        userData=node_user_data(USER_DATA, metrics),
     )
     properties = ProvisionedWorkerPoolProperties(
         createNodeWorkers=NodeWorkerTarget.per_node(1),
@@ -511,6 +514,8 @@ def build_pool_request(pool: dict, namespace: str, worker_tag: str, template_id:
         # 30 minutes, and an empty pool counts as idle, so it would never scale up.
         idlePoolShutdown=AutoShutdown(enabled=False),
         workerTag=worker_tag,
+        # The nodes' CPU, RAM and GPU use, from the metrics script worker-userdata.sh installs.
+        metricsEnabled=metrics,
     )
     return usage, properties
 
