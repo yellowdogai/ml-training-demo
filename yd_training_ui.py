@@ -1,14 +1,15 @@
 """The buttons and views behind yd-training.ipynb. Each notebook step calls one function here.
 
-Step 1 chooses the cloud, AWS or Google Cloud, with nothing chosen until you pick. The
-set-up steps (check, set up, clean up) are that cloud's: they drive configure.py or
-configure_gcp.py. Training, results and sweeps are the same for both: like train.py,
-they only use the YellowDog names in the cloud's [clouds.<name>] entry.
+Step 1 chooses where to train: AWS or Google Cloud VMs, or a Kubernetes cluster from
+YellowDog's cluster service (YCS), with nothing chosen until you pick. The set-up steps
+(check, set up, clean up) are that choice's: they drive configure.py, configure_gcp.py
+or configure_ycs.py. Training, results and sweeps are the same for all: like train.py,
+they only use the YellowDog names in the [clouds.<name>] entry.
 
 Nothing that costs money or changes an account happens without a button click. For a
-headless run (jupyter nbconvert --execute), set DEMO_CLOUD to aws or gcp, and
+headless run (jupyter nbconvert --execute), set DEMO_CLOUD to aws, gcp or ycs, and
 DEMO_AUTO=1 to click Apply and Start training automatically; DEMO_NODES=2 makes that
-training run multi-node, DEMO_WORKLOAD=busy makes it train for 2 minutes, and
+training run multi-node, DEMO_WORKLOAD=quick makes it train for seconds, not 2 minutes, and
 DEMO_SWEEP=1 also starts the sweep. Clean up is never automatic.
 """
 
@@ -19,13 +20,14 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import json  # noqa: E402
+from html import unescape
 from html import escape  # values from the clouds, YellowDog and Hugging Face go into HTML escaped
+import re
 import shutil
 import sys
+import threading
 import time
-from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as CallTimeout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ipywidgets as widgets
@@ -36,9 +38,11 @@ from IPython.display import HTML, Markdown, display
 
 import configure
 import configure_gcp
+import configure_ycs
 import multinode
 import node_metrics
 import train
+import ycs_cluster
 from yd_common import NAMESPACE, clouds, make_client, metrics_enabled  # also loads .env
 
 HERE = Path(__file__).resolve().parent
@@ -49,7 +53,8 @@ AUTO = os.environ.get("DEMO_AUTO") == "1"
 AUTO_SWEEP = os.environ.get("DEMO_SWEEP") == "1"
 AUTO_CLOUD = os.environ.get("DEMO_CLOUD") or None
 AUTO_NODES = int(os.environ.get("DEMO_NODES") or 1)
-AUTO_WORKLOAD = os.environ.get("DEMO_WORKLOAD") or "quick"
+# Busy by default here, unlike train.py: the notebook's GPU chart needs a run long enough to show.
+AUTO_WORKLOAD = os.environ.get("DEMO_WORKLOAD") or "busy"
 POLL_SECONDS = 10
 CALL_TIMEOUT = 30  # the SDK's requests have no timeout; a stalled one must not freeze the view
 
@@ -60,6 +65,9 @@ SETUPS = {
             "machine": lambda config: config["instance_type"]},
     "gcp": {"label": "Google Cloud", "setup": "configure_gcp.py", "gpu": "NVIDIA L4", "price": "about $0.85",
             "machine": lambda config: config["machine_type"]},
+    # The cluster's GPU node pool takes the first of these types with capacity.
+    "ycs": {"label": "Kubernetes (YCS)", "setup": "configure_ycs.py", "gpu": "NVIDIA T4, L4 or A10G",
+            "price": "about $0.55 to $1.20", "machine": lambda config: " or ".join(config["instance_types"])},
 }
 
 STATE_COLOURS = {"node running": "#2ca02c", "no capacity": "#d62728", "some zones full": "#ff7f0e",
@@ -87,7 +95,6 @@ REGION_PLACES = {
 
 # "nodes": the step 4 run's nodes and when it ran, for the GPU chart in step 5.
 _state = {"cloud": None, "run": None, "runs": [], "nodes": None}
-_calls = ThreadPoolExecutor(max_workers=4)
 
 
 class NoCloud(Exception):
@@ -116,6 +123,8 @@ def _needs_cloud(step):
 def _config(name: str | None = None) -> dict:
     """The chosen cloud's settings, as its setup script reads them."""
     name = name or _cloud()
+    if name == "ycs":
+        return ycs_cluster.load_config()
     return configure.load_config() if name == "aws" else configure_gcp.load_config()
 
 
@@ -125,12 +134,26 @@ def _label(name: str | None = None) -> str:
 
 def _machine(config: dict) -> str:
     setup = SETUPS[_cloud()]
+    if _cloud() == "ycs":
+        return f"GPU node ({setup['machine'](config)}: 1 × {setup['gpu']})"
     return f"{setup['machine'](config)} (1 × {setup['gpu']})"
+
+
+def _at_once(config: dict) -> int:
+    """How many single-node runs may train at once: the pool's nodes, or the cluster's agents and GPUs."""
+    if _cloud() == "ycs":
+        return min(int(config.get("agents", 1)), int(config.get("max_gpus", 1)))
+    return config["pool"]["max_nodes"]
 
 
 def _locations(config: dict) -> list[str]:
     """The regions the cloud's templates try, in order."""
     return config["regions"] if _cloud() == "aws" else [config["region"]]
+
+
+def _cluster_api(config: dict):
+    """The YCS cluster's Kubernetes API, through YellowDog; None if it isn't running."""
+    return ycs_cluster.cluster_api(config, NAMESPACE)
 
 
 def _box(kind: str, title: str, body: str = "") -> HTML:
@@ -143,11 +166,22 @@ def _box(kind: str, title: str, body: str = "") -> HTML:
 
 
 def _call(fn, *args):
-    """Run a YellowDog call with a time limit; None if it didn't answer in time."""
-    try:
-        return _calls.submit(fn, *args).result(timeout=CALL_TIMEOUT)
-    except CallTimeout:
-        return None
+    """Run a YellowDog call with a time limit; None if it didn't answer in time, or failed.
+
+    Each call has a thread of its own, so one that never answers holds up nothing after it.
+    """
+    result: dict = {}
+
+    def run():
+        try:
+            result["value"] = fn(*args)
+        except Exception as error:   # shown as a call that didn't answer; the caller tries again
+            result["error"] = error
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(CALL_TIMEOUT)
+    return result.get("value")
 
 
 def _button(label: str, style: str = "success", width: str = "220px") -> widgets.Button:
@@ -173,7 +207,7 @@ def _regions_frame(names) -> pd.DataFrame:
 def _hub_json(name: str, revision: str = "main") -> dict:
     from huggingface_hub import hf_hub_download
 
-    return json.loads(Path(hf_hub_download(os.environ["HF_REPO"], name, revision=revision, force_download=True)).read_text())
+    return json.loads(Path(hf_hub_download(os.environ["HF_REPO"], name, revision=revision, force_download=True)).read_text(encoding="utf-8"))
 
 
 def _log_tail(run_id: str, last: int = 30) -> str:
@@ -191,8 +225,16 @@ def _guarded(handler, button: widgets.Button, retry_label: str, area: widgets.Ou
     otherwise JupyterLab puts it, and any error, in its log where no one sees it.
     """
     def run(clicked):
+        failed = None
         with area:
-            _run_shown(handler, clicked, button, retry_label)
+            try:
+                _run_shown(handler, clicked, button, retry_label)
+            except Exception as error:   # only in a headless run: _run_shown re-raises then
+                failed = error
+        # Raised out here: an Output widget keeps any error raised inside it to itself,
+        # and a headless run must fail.
+        if failed:
+            raise failed
     return run
 
 
@@ -231,19 +273,29 @@ def _show_password(password: str) -> None:
     display(shown, hide)
 
 
+def _failed(title: str, detail: str) -> None:
+    """Show why a step can't go on; in a headless run, fail it there, rather than carry on to
+    a step that can only wait for something that will never be."""
+    display(_box("bad", title, detail))
+    if AUTO:
+        raise RuntimeError(f"{title} {re.sub('<[^>]+>', '', unescape(detail))}")
+
+
 def _click_if_auto(handler, button: widgets.Button) -> None:
     """In a headless run, act as if the button was clicked. Called directly, so errors fail the run."""
     if AUTO:
         handler(button)
 
 
-def _keyring_warnings(client, keyring: str, worker_tag: str) -> list[str]:
-    """What step 2 should point out before Apply, the same for every cloud."""
+def _keyring_warnings(client, keyring: str, worker_tag: str, replaces_pool: bool = True) -> list[str]:
+    """What step 3 should point out before Apply, the same for every cloud."""
     warnings = []
     names = {k.name for k in client.keyring_client.find_all_keyrings()}
     if keyring not in names:
         warnings.append(f"The keyring <b>{keyring}</b> is new. Its password is shown <b>once</b> after Apply: "
                         "save it somewhere safe, because YellowDog can't show it again.")
+    if not replaces_pool:
+        return warnings
     pools = list(configure.our_pools(client, NAMESPACE, worker_tag))
     if any(p.claimedWorkerCount or p.workingWorkerCount for p in pools):
         warnings.append("The current worker pool is running a task, so it won't be replaced until it's idle.")
@@ -257,7 +309,7 @@ def _keyring_warnings(client, keyring: str, worker_tag: str) -> list[str]:
 def choose_cloud() -> None:
     """Step 1: AWS or Google Cloud, for every step after this one. Nothing is chosen until you pick."""
     options = [(SETUPS[name]["label"], name) for name in clouds() if name in SETUPS]
-    picker = widgets.ToggleButtons(options=options, value=None, style={"button_width": "160px"})
+    picker = widgets.ToggleButtons(options=options, value=None, style={"button_width": "170px"})
     shown = widgets.Output()
 
     def chosen(change):
@@ -265,6 +317,13 @@ def choose_cloud() -> None:
         with shown:
             shown.clear_output()
             config = _config()
+            if _cloud() == "ycs":
+                display(_box("ok", f"Using {_label()}.",
+                             f"Training runs in an EKS cluster in {config['region']} that YellowDog's cluster service "
+                             f"provisions, on a {_machine(config)} the cluster starts when a task asks for one. "
+                             f"Set up with {SETUPS['ycs']['setup']}'s settings in <code>yd-training.toml</code>. "
+                             "Unlike the VM pools, the cluster bills while it stands: clean it up when you've finished."))
+                return
             where = (f"{len(config['regions'])} AWS regions" if _cloud() == "aws"
                      else f"{len(config['zones'])} zones of {config['region']}")
             display(_box("ok", f"Using {_label()}.",
@@ -273,10 +332,11 @@ def choose_cloud() -> None:
                          "Run the next cells. To switch clouds, pick the other one and run them again."))
 
     picker.observe(chosen, names="value")
-    display(widgets.HTML("<b>Where should training run?</b>"), picker, shown)
+    display(widgets.HTML("<b>Where should training run?</b> On VMs in AWS or Google Cloud, or in a Kubernetes "
+                         "cluster from YellowDog's cluster service (YCS), in AWS."), picker, shown)
     if AUTO:
         if AUTO_CLOUD not in SETUPS:
-            raise RuntimeError("a headless run needs DEMO_CLOUD set to aws or gcp")
+            raise RuntimeError("a headless run needs DEMO_CLOUD set to aws, gcp or ycs")
         picker.value = AUTO_CLOUD
 
 
@@ -322,7 +382,7 @@ def _checks() -> list[tuple[bool, str, str]]:
                       ("HF_TOKEN", "a Hugging Face token with write access")):
         results.append((bool(os.environ.get(name)), f"{name} is set in .env", f"Add {name}: {why}."))
 
-    results += _aws_checks() if _cloud() == "aws" else _gcp_checks()
+    results += _gcp_checks() if _cloud() == "gcp" else _aws_checks()   # YCS's cluster is in AWS
 
     results.append((bool(configure.yd_path()), "YellowDog CLI installed",
                     "Run <code>python -m pip install -r requirements.txt</code> in a terminal, then restart JupyterLab."))
@@ -363,37 +423,39 @@ def check() -> bool:
     if all(ok for ok, _, _ in results):
         display(_box("ok", "All set.", "Go on to step 3."))
         return True
-    display(_box("bad", "Fix the items marked ❌, then run this cell again.",
-                 "Settings go in the <code>.env</code> file in the project folder. After changing it, "
-                 "restart the kernel (<b>Kernel > Restart Kernel</b>) and run the cells from the top."))
+    _failed("Fix the items marked ❌, then run this cell again.",
+            "Settings go in the <code>.env</code> file in the project folder. After changing it, "
+            "restart the kernel (<b>Kernel > Restart Kernel</b>) and run the cells from the top.")
     return False
 
 
 # --- Step 3: set up ---------------------------------------------------------------------
 
-def _apply_button(apply) -> None:
+def _apply_button(apply, takes: str = "about a minute") -> None:
     button = _button("Apply configuration")
     result = widgets.Output()
-    display(widgets.HTML("<b>If that looks right, click Apply.</b> It takes about a minute, and is safe to repeat."),
+    display(widgets.HTML(f"<b>If that looks right, click Apply.</b> It takes {takes}, and is safe to repeat."),
             button, result)
 
     def clicked(_):
         button.disabled, button.description = True, "Applying..."
+        failed = None
         with result:
             client = make_client()
             try:
-                password = apply(client)
-                if password:
-                    _show_password(password)
+                # A new keyring's password is shown as soon as it's made, before a later step can fail.
+                apply(client, _show_password)
                 display(_box("ok", "Configured.", "Go on to step 4."))
                 button.description = "Applied"
             except (Exception, SystemExit) as error:
                 display(_box("bad", "Configuration failed:", escape(str(error))))
                 button.disabled, button.description = False, "Try again"
-                if AUTO:
-                    raise
+                failed = error
             finally:
                 client.close()
+        # Raised out here, as an Output widget keeps errors raised inside it to itself.
+        if failed and AUTO:
+            raise RuntimeError(f"configuration failed: {failed}")
 
     button.on_click(clicked)
     _click_if_auto(clicked, button)
@@ -444,17 +506,19 @@ def _set_up_aws() -> None:
     finally:
         client.close()
     if not regions:
-        display(_box("bad", "No usable region.", "See the reasons printed above the map. If you don't use each "
-                     "region's default VPC, set <code>AWS_VPC</code> in .env to your VPC's name or ID."))
+        _failed("No usable region.", "See the reasons printed above the map. If you don't use each "
+                "region's default VPC, set <code>AWS_VPC</code> in .env to your VPC's name or ID.")
         return
     for warning in warnings:
         display(_box("warn", "Check:", warning))
 
-    def apply(client):
+    def apply(client, on_password):
         print("1. AWS IAM user")
         configure.ensure_iam_user(config["iam_user"], config)
         print("2. YellowDog keyring")
         password = configure.ensure_credential(client, config["iam_user"], keyring, credential, False)
+        if password:
+            on_password(password)
         print("3. Security groups and YellowDog templates")
         configure.ensure_security_groups(regions, multinode=True)
         configure.RESOURCES.write_text(json.dumps(configure.all_resources(regions, config, NAMESPACE), indent=2) + "\n",
@@ -462,7 +526,6 @@ def _set_up_aws() -> None:
         configure.yd_cli("resource", "create", "--namespace", NAMESPACE, str(configure.RESOURCES))
         print("4. Worker pool")
         configure.replace_pool(client, config["pool"], NAMESPACE, worker_tag, configure.template_name(config))
-        return password
 
     _apply_button(apply)
 
@@ -472,7 +535,7 @@ def _set_up_gcp() -> None:
     try:
         project = configure_gcp.project_of(config)
     except SystemExit as error:
-        display(_box("bad", "No project.", f"{escape(str(error))}. Then run step 2 again."))
+        _failed("No project.", f"{escape(str(error))}. Then run step 2 again.")
         return
     gcloud = configure_gcp.Gcloud(project)
     display(Markdown(f"Checking project **{escape(project)}**: the image, and {len(config['zones'])} zones..."))
@@ -484,7 +547,7 @@ def _set_up_gcp() -> None:
             print(f"image {image}")
             zones = configure_gcp.usable_zones(gcloud, config)
         except (SystemExit, RuntimeError) as error:
-            display(_box("bad", "Can't set up yet:", escape(str(error))))
+            _failed("Can't set up yet:", escape(str(error)))
             return
     frame = pd.DataFrame({"order": range(1, len(config["zones"]) + 1), "zone": config["zones"],
                           "state": ["usable" if z in zones else "skipped" for z in config["zones"]]})
@@ -516,13 +579,45 @@ def _set_up_gcp() -> None:
     for warning in warnings:
         display(_box("warn", "Check:", warning))
 
-    _apply_button(lambda client: configure_gcp.apply(client, gcloud, config, NAMESPACE, zones))
+    _apply_button(lambda client, on_password: configure_gcp.apply(client, gcloud, config, NAMESPACE, zones,
+                                                                  on_password=on_password))
+
+
+def _set_up_ycs() -> None:
+    config = _config()
+    display(Markdown(f"Looking up the network in **{config['region']}** and any cluster already there..."))
+    try:
+        plan = configure_ycs.plan(config, NAMESPACE)
+    except (RuntimeError, SystemExit) as error:
+        _failed("Can't look it up:", f"{escape(str(error))}. Check the AWS sign-in in step 2.")
+        return
+    cluster = ycs_cluster.Ycs().find_live(NAMESPACE, config["cluster"])
+    if cluster:
+        display(_box("ok" if cluster["status"] == "RUNNING" else "info",
+                     f"The cluster {escape(cluster['name'])} exists: {escape(cluster['status'])}.",
+                     "Apply brings the rest up to date in a few minutes."))
+    display(_box("info", "Clicking Apply will set up:", "<br>".join("• " + escape(line) for line in plan)))
+
+    keyring, _, _ = config["credential"].partition("/")
+    client = make_client()
+    try:
+        warnings = _keyring_warnings(client, keyring, config["target"]["worker_tag"], replaces_pool=False)
+    finally:
+        client.close()
+    warnings.append("The cluster <b>bills while it stands</b>, about $0.20 an hour for its control plane, a NAT "
+                    "gateway and the agent's node; GPU nodes bill only while a task runs. Remove it with "
+                    "<b>Clean up</b> at the end of the notebook when you've finished.")
+    for warning in warnings:
+        display(_box("warn", "Check:", warning))
+
+    _apply_button(lambda client, on_password: configure_ycs.apply(client, config, NAMESPACE, on_password=on_password),
+                  takes="about 20 minutes the first time, while YellowDog provisions the cluster, and a few after that")
 
 
 @_needs_cloud
 def set_up() -> None:
     """Step 3: show what will be set up in the chosen cloud and any warnings, then apply it with a button."""
-    _set_up_aws() if _cloud() == "aws" else _set_up_gcp()
+    {"aws": _set_up_aws, "gcp": _set_up_gcp, "ycs": _set_up_ycs}[_cloud()]()
 
 
 # --- Step 4: train ----------------------------------------------------------------------
@@ -543,23 +638,53 @@ def _region_states(regions: pd.DataFrame, sources: pd.DataFrame) -> pd.DataFrame
     return merged.fillna({"state": "not tried"})
 
 
-def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML, worker_tag: str) -> str:
+def _cluster_view(api, config: dict) -> None:
+    """A YCS run's pods, and the GPU nodes the cluster starts for them, from Kubernetes."""
+    found = _call(ycs_cluster.run_view, api, config) if api else None
+    if not found:
+        display(HTML("<i>Waiting for the cluster to answer...</i>"))
+        return
+    pods, nodes = found
+    if nodes:
+        display(Markdown("**GPU nodes** (the cluster starts one per GPU a task asks for):"),
+                pd.DataFrame(nodes).set_index("node"))
+    if pods:
+        display(Markdown("**The task's pods** (rank 0 publishes; for 2 nodes, rank 1 starts once rank 0 has a node):"),
+                pd.DataFrame(pods)[["pod", "rank", "phase", "zone", "node", "waiting"]].set_index("pod"))
+    elif not nodes:
+        display(HTML("<i>No task pods yet: the cluster's agent picks the task up within seconds.</i>"))
+
+
+def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML, worker_tag: str,
+           deadline: float | None = None, pool_id: str | None = None) -> str:
     """Refresh the live view until the work finishes; returns its final status.
 
-    The same for every cloud: the pool's compute sources and the tasks, from YellowDog.
+    For VMs, the pool's compute sources and the tasks, from YellowDog. For the YCS
+    cluster, which has no compute sources, the task's pods and GPU nodes, from Kubernetes.
+    As train.follow does, cancels the run, returning CANCELLED, once time.monotonic()
+    passes deadline or pool_id, the run's own pool, has ended.
     """
     client = make_client()
-    regions = _regions_frame(_locations(_config()))
+    cluster = _cloud() == "ycs"
+    config = _config()
+    api = _call(_cluster_api, config) if cluster else None
+    regions = None if cluster else _regions_frame(_locations(config))
     started = time.time()
+    failures = 0
     try:
         while True:
             requirement = _call(client.work_client.get_work_requirement_by_id, work_requirement_id)
             if requirement is None:
+                failures += 1
+                if failures >= 3 * train.POLL_FAILURES:
+                    raise RuntimeError(f"YellowDog didn't answer {failures} times in a row: the run may still be "
+                                       f"going. See it in YellowDog's portal")
                 header.value = f"<i>YellowDog didn't answer in {CALL_TIMEOUT} s; trying again...</i>"
                 time.sleep(POLL_SECONDS)
                 continue
+            failures = 0
             status = requirement.status.name
-            sources = pd.DataFrame(_call(configure.pool_sources, client, NAMESPACE, worker_tag) or [])
+            sources = pd.DataFrame([] if cluster else _call(configure.pool_sources, client, NAMESPACE, worker_tag) or [])
             tasks = pd.DataFrame(_call(train.task_states, client, work_requirement_id) or [])
             minutes = (time.time() - started) / 60
             where = ""
@@ -570,15 +695,27 @@ def _watch(work_requirement_id: str, view: widgets.Output, header: widgets.HTML,
                             f"<span style='color:#666'>({minutes:.1f} min, updated {time.strftime('%H:%M:%S')})</span>")
             with view:
                 view.clear_output(wait=True)
+                if cluster:
+                    _cluster_view(api, config)
                 if not sources.empty:
                     _region_map(_region_states(regions, sources), "state", height=320).show()
                     tried = sources[sources["status"] != "NEW"]
                     if not tried.empty:
                         display(tried[["source", "status", "instances", "message"]].reset_index(drop=True))
                 if not tasks.empty:
-                    display(tasks[["run", "status", "region", "source"]])
+                    display(tasks[["run", "status"]] if cluster else tasks[["run", "status", "region", "source"]])
             if requirement.status in train.FINISHED:
                 return status
+            pool = _call(client.worker_pool_client.get_worker_pool_by_id, pool_id) if pool_id else None
+            reason = None
+            if pool is not None and pool.status in train.POOL_ENDED:
+                reason = f"its worker pool is {pool.status.name}, so its task can't start"
+            elif deadline is not None and time.monotonic() > deadline:
+                reason = "it hasn't finished in the time allowed"
+            if reason:
+                train.cancel(client, work_requirement_id)
+                header.value = f"<b>Cancelled</b>: {escape(reason)}."
+                return "CANCELLED"
             time.sleep(POLL_SECONDS)
     finally:
         client.close()
@@ -608,13 +745,18 @@ def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1, 
         header.value = "Submitting (and making sure the dataset is on Hugging Face)..."
         requirement_id = train.submit(client, requirement, tasks)
         header.value = "Submitted. YellowDog is looking for capacity..."
-        status = _watch(requirement_id, view, header, options.worker_tag)
+        status = _watch(requirement_id, view, header, options.worker_tag,
+                        deadline=train.follow_deadline(options, len(tasks)), pool_id=pool_id)
         finished = True
         states = {s["run"]: s for s in train.task_states(client, requirement_id)}
         if record_nodes:
+            # In the YCS cluster, the node is the agent's, which reports the run's pods'
+            # GPU nodes, a multi-node run's by rank.
+            ranks = nodes if _cloud() == "ycs" else 1
             _state["nodes"] = {"nodes": node_metrics.run_nodes(client, pool_id, [s["node_id"] for s in states.values()
                                                                                 if s.get("node_id")]),
-                               "start": started, "end": datetime.now(timezone.utc), "run_id": runs[0].run_id}
+                               "start": started, "end": datetime.now(timezone.utc), "run_id": runs[0].run_id,
+                               "ranks": ranks, "cluster": _cloud() == "ycs"}
     finally:
         if pool_id and (finished or "requirement_id" not in locals()):
             multinode.shutdown(client, pool_id)
@@ -633,7 +775,8 @@ def _start(runs: list, button: widgets.Button, done_label: str, nodes: int = 1, 
             state = states.get(run.run_id, {})
             link = run.log_url(options.hf_repo)
             if state.get("status") == "COMPLETED":
-                display(_box("ok", escape(f"{run.run_id} finished, trained in {state.get('region')}."),
+                where = state.get("region") or "the cluster"
+                display(_box("ok", escape(f"{run.run_id} finished, trained in {where}."),
                              f'<a href="{link}" target="_blank">Full log</a>'))
             else:
                 display(_box("bad", escape(f"{run.run_id} ended {state.get('status', status)}."),
@@ -656,7 +799,8 @@ def start_training() -> None:
                                style={"description_width": "80px"}, layout=widgets.Layout(width="420px"))
     seed = widgets.IntText(value=42, description="Seed", style={"description_width": "80px"},
                            layout=widgets.Layout(width="200px"))
-    nodes = widgets.ToggleButtons(options=[("1 node", 1), ("2 nodes, close together", 2)], value=AUTO_NODES,
+    two = "2 nodes, one zone" if _cloud() == "ycs" else "2 nodes, close together"
+    nodes = widgets.ToggleButtons(options=[("1 node", 1), (two, 2)], value=AUTO_NODES,
                                   description="Nodes", style={"description_width": "80px", "button_width": "190px"})
     workload = widgets.ToggleButtons(options=[("Quick: seconds", "quick"), ("Busy: 2 minutes", "busy")],
                                      value=AUTO_WORKLOAD, description="Workload",
@@ -675,7 +819,25 @@ def start_training() -> None:
         training = (f"train a wider model ({' × '.join(map(str, train.WORKLOADS['busy']['hidden-sizes']))}) for "
                     f"<b>{train.WORKLOADS['busy']['train-seconds'] // 60} minutes</b>, as many epochs as fit, so the GPU "
                     "chart in step 5 shows it at work" if busy else "train the small model, which takes seconds")
-        if nodes.value == 1:
+        if _cloud() == "ycs":
+            gpus = int(config.get("max_gpus", 1))
+            if nodes.value == 1:
+                what = (f"• run the task as a pod on <b>one {machine}</b>, which the cluster starts in "
+                        f"{config['region']} (or reuses, if one is idle), {setup['price']} an hour on demand;<br>"
+                        f"• {training};<br>"
+                        f"• take about <b>{8 if busy else 6} minutes</b> with a new node; the node goes "
+                        f"{config.get('idle_node_minutes', 5)} minutes after the run;<br>")
+            elif gpus < 2:
+                what = (f"• <b>not run:</b> 2 nodes needs 2 GPUs, but <code>[ycs] max_gpus</code> in "
+                        f"<code>yd-training.toml</code> is {gpus}. Raise it to 2, then click Apply in step 3 again;<br>")
+            else:
+                what = (f"• run a pod on each of <b>two GPU nodes</b> ({setup['machine'](config)}: 1 × {setup['gpu']} each) "
+                        "in one zone: rank 0 first, then rank 1 in rank 0's "
+                        f"zone, {setup['price']} an hour each;<br>"
+                        "• measure the link between the pods, then " + training.replace("train ", "train one ", 1)
+                        + " on both GPUs at once;<br>"
+                        f"• take about <b>{12 if busy else 10} minutes</b> with new nodes;<br>")
+        elif nodes.value == 1:
             what = (f"• start <b>one {machine}</b> in the first {'region' if _cloud() == 'aws' else 'zone'} with "
                     f"capacity, {setup['price']} an hour on demand;<br>"
                     f"• {training};<br>"
@@ -700,6 +862,9 @@ def start_training() -> None:
 
     def start(_):
         button.disabled, button.description = True, "Training..."
+        if _cloud() == "ycs" and nodes.value > int(config.get("max_gpus", 1)):
+            raise RuntimeError(f"2 nodes needs [ycs] max_gpus of 2 or more in yd-training.toml; it is "
+                               f"{config.get('max_gpus', 1)}. Raise it, then click Apply in step 3 again")
         settings = {**train.WORKLOADS[workload.value], "seed": seed.value}
         if workload.value == "quick":
             settings["epochs"] = epochs.value
@@ -791,19 +956,106 @@ def results() -> None:
     accordion = widgets.Accordion(children=[log])
     accordion.set_title(0, "The run's log (click to open)")
     display(accordion)
-    _gpu_chart()
+    _gpu_chart(metrics)
     display(_box("info", "Serve it:", "model.onnx is self-contained, so any KServe v2 server (Triton, MLServer) can serve it. "
                  "See the model card on Hugging Face for a request body."))
 
 
-def _gpu_chart() -> None:
+# The agents send readings in batches: how often, and for how long, the chart reads them
+# again on its own while the end of the run's are still to come.
+CHART_REFRESH_SECONDS = 30
+CHART_REFRESH_MINUTES = 5
+
+
+def gpu_figure(recorded: dict, rows: list[dict]):
+    """The chart of a run's readings, from node_metrics.measurements: one line per node (for
+    the YCS cluster, per rank's GPU node), one panel per measure, the run shaded."""
+    frame = pd.DataFrame(rows)
+    frame = frame[frame["metric"].isin(node_metrics.GPU_METRICS)].copy()
+    if recorded.get("cluster"):
+        # The pods' GPU nodes, which the cluster's agent reports: one per rank.
+        frame["node"] = "GPU node, " + frame["role"].where(frame["role"].str.startswith("rank"), "rank 0")
+    else:
+        frame["node"] = frame["role"] + " (" + frame["node"].str[-6:] + ")"
+    frame["measure"] = frame["metric"].map(node_metrics.GPU_METRICS)
+    frame["time"] = frame["time"].dt.tz_convert(None)
+    fig = px.line(frame, x="time", y="value", color="node", facet_row="measure", markers=True,
+                  category_orders={"measure": list(node_metrics.GPU_METRICS.values())},
+                  title=f"Run {recorded['run_id']}: a reading every 15 seconds from each node (times UTC)")
+    fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
+    fig.update_yaxes(matches=None, title_text="", rangemode="tozero")
+    fig.add_vrect(x0=recorded["start"].astimezone(timezone.utc).replace(tzinfo=None),
+                  x1=recorded["end"].astimezone(timezone.utc).replace(tzinfo=None),
+                  fillcolor="#4c78a8", opacity=0.06, line_width=0)
+    fig.update_layout(height=170 * len(node_metrics.GPU_METRICS) + 80, legend_title_text="")
+    return fig
+
+
+# A run that trains for less than this falls between a few readings, 15 s apart.
+SHORT_TRAINING_SECONDS = 60
+
+
+def performance_summary(recorded: dict, rows: list[dict]) -> pd.DataFrame:
+    """Each node's (or rank's) readings during the run, summed up: one column per node."""
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    frame = frame[(frame["time"] >= recorded["start"]) & (frame["time"] <= recorded["end"])]
+    hours = (recorded["end"] - recorded["start"]).total_seconds() / 3600
+    columns = {}
+    for (node, role), readings in frame.groupby(["node", "role"], sort=True):
+        values = {metric: group["value"] for metric, group in readings.groupby("metric")}
+
+        def stat(metric, how, unit, digits=0):
+            series = values.get(metric)
+            if series is None or series.empty:
+                return "–"
+            return f"{getattr(series, how)():,.{digits}f}{unit}"
+
+        power = values.get("gpu-power-watts")
+        label = ("GPU node, " + (role if role.startswith("rank") else "rank 0")) if recorded.get("cluster") \
+            else f"{role} ({node[-6:]})"
+        columns[label] = {
+            "GPU utilisation, peak": stat("gpu-utilization-percentage", "max", "%"),
+            "GPU utilisation, average": stat("gpu-utilization-percentage", "mean", "%"),
+            "GPU memory in use, peak": stat("gpu-memory-utilization-percentage", "max", "%"),
+            "GPU power, peak": stat("gpu-power-watts", "max", " W"),
+            "GPU energy over the run": "–" if power is None or power.empty else f"{power.mean() * hours:,.1f} Wh",
+            "GPU temperature, peak": stat("gpu-temperature-celsius", "max", " °C"),
+            "CPU utilisation, average": stat("cpu-utilization-percentage", "mean", "%"),
+            "RAM in use, peak": stat("ram-utilization-percentage", "max", "%"),
+            "Readings": str(values.get("gpu-utilization-percentage", pd.Series(dtype=float)).size),
+        }
+    return pd.DataFrame(columns)
+
+
+def _summary_html(recorded: dict, rows: list[dict]) -> HTML:
+    table = performance_summary(recorded, rows)
+    if table.empty:
+        return HTML("")
+    return HTML("<h4>During the run, on each node</h4>" + table.to_html(classes="yd-summary", border=0)
+                + "<p style='color:#666'>Averages and energy cover the whole run, from Start training to "
+                "COMPLETED, setup included. GPU memory stays low whatever the workload: the dataset is "
+                "about 2 MB, so the model and its batches fit in a few hundred MB. Utilisation and power "
+                "show the GPU at work.</p>")
+
+
+def _readings_complete(recorded: dict, rows: list[dict]) -> bool:
+    """Whether the readings reach the end of the run: the last batch has arrived."""
+    return bool(rows) and max(row["time"] for row in rows) >= recorded["end"] - timedelta(seconds=30)
+
+
+def _gpu_chart(trained: dict | None = None) -> None:
     """Each node's GPU and CPU use during the step 4 run, from YellowDog's metrics.
 
     The nodes' agents send their readings in batches, so the last minute of a run can
-    arrive after it ends: the Refresh button reads them again.
+    arrive after it ends. Until it has, the chart reads them again on its own, every
+    CHART_REFRESH_SECONDS for up to CHART_REFRESH_MINUTES; a headless run waits for
+    them before drawing. The Refresh button reads them again at any time.
+    trained is the run's metrics.json, which says how long it trained.
     """
     recorded = _state["nodes"]
-    display(Markdown("### GPU use on each node"))
+    display(Markdown("### Performance on each node"))
     if not metrics_enabled():
         display(_box("info", "Performance monitoring is off.",
                      "<code>yd-training.toml</code> has <code>[metrics] enabled = false</code>, so the nodes send no "
@@ -814,41 +1066,65 @@ def _gpu_chart() -> None:
                      "The chart shows the run this notebook started, from the metrics YellowDog's agent "
                      "collects on every node (see the README's GPU metrics section)."))
         return
+    seconds = (trained or {}).get("train_seconds")
+    if (trained or {}).get("run_id") == recorded["run_id"] and seconds is not None and seconds < SHORT_TRAINING_SECONDS:
+        display(_box("info", f"This run trained for {seconds:.0f} seconds, so the chart shows little.",
+                     "Each node takes a reading every 15 seconds, so most of them land before or after "
+                     "the training. For a chart that shows the GPUs at work, choose <b>Busy</b> in step 4 "
+                     "and train again: it trains a wider model for 2 minutes."))
     chart, refresh = widgets.Output(), _button("Refresh", style="", width="120px")
+    note = HTML("<p style='color:#666'>The shaded span is the run, from Start training to COMPLETED; "
+                "the node may have booted before it.</p>")
 
-    def draw(_=None):
-        with chart:
-            chart.clear_output(wait=True)
-            try:
-                rows = node_metrics.measurements(NAMESPACE, recorded["nodes"], recorded["start"],
-                                                 datetime.now(timezone.utc))
-            except Exception as error:
-                display(_box("warn", "Couldn't read the metrics from YellowDog:", escape(str(error)[:300])))
-                return
-            if not rows:
-                display(_box("info", "No readings yet.", "The nodes send them every minute or so: click Refresh shortly."))
-                return
-            frame = pd.DataFrame(rows)
-            frame["node"] = frame["role"] + " (" + frame["node"].str[-6:] + ")"
-            frame["measure"] = frame["metric"].map(node_metrics.GPU_METRICS)
-            frame["time"] = frame["time"].dt.tz_convert(None)
-            fig = px.line(frame, x="time", y="value", color="node", facet_row="measure", markers=True,
-                          category_orders={"measure": list(node_metrics.GPU_METRICS.values())},
-                          title=f"Run {recorded['run_id']}: a reading every 15 seconds from each node (times UTC)")
-            fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
-            fig.update_yaxes(matches=None, title_text="", rangemode="tozero")
-            fig.add_vrect(x0=recorded["start"].astimezone(timezone.utc).replace(tzinfo=None),
-                          x1=recorded["end"].astimezone(timezone.utc).replace(tzinfo=None),
-                          fillcolor="#4c78a8", opacity=0.06, line_width=0)
-            fig.update_layout(height=170 * len(node_metrics.GPU_METRICS) + 80, legend_title_text="")
-            fig.show()
-            display(HTML("<p style='color:#666'>The shaded span is the run, from Start training to COMPLETED; "
-                         "the node may have booted before it. Training this small model takes seconds, "
-                         "so only a reading or two catches the GPU busy.</p>"))
+    def read() -> list[dict]:
+        return node_metrics.measurements(NAMESPACE, recorded["nodes"], recorded["start"],
+                                         datetime.now(timezone.utc), ranks=recorded.get("ranks", 1))
 
-    refresh.on_click(_guarded(draw, refresh, "Refresh", chart))
+    def show(*shown) -> None:
+        # append_display_data, not "with chart:", so the refresh thread can update it too.
+        chart.clear_output(wait=True)
+        for item in shown:
+            chart.append_display_data(item)
+
+    def draw(rows: list[dict] | None = None, waiting: bool = False) -> bool:
+        """Shows the readings; True once they reach the end of the run."""
+        try:
+            rows = read() if rows is None else rows
+        except Exception as error:
+            show(_box("warn", "Couldn't read the metrics from YellowDog:", escape(str(error)[:300])))
+            return False
+        complete = _readings_complete(recorded, rows)
+        later = (f"Still arriving: this updates itself every {CHART_REFRESH_SECONDS} s for a few minutes."
+                 if waiting and not complete else "Click Refresh shortly.")
+        if not rows:
+            show(_box("info", "No readings yet.", f"The nodes send them every minute or so. {later}"))
+        elif complete or not waiting:
+            show(gpu_figure(recorded, rows), note, _summary_html(recorded, rows))
+        else:
+            show(gpu_figure(recorded, rows), note, HTML(f"<p style='color:#666'>{later}</p>"),
+                 _summary_html(recorded, rows))
+        return complete
+
+    def keep_reading() -> None:
+        for _ in range(CHART_REFRESH_MINUTES * 60 // CHART_REFRESH_SECONDS):
+            time.sleep(CHART_REFRESH_SECONDS)
+            if draw(waiting=True):
+                return
+        draw()
+
+    refresh.on_click(_guarded(lambda _=None: draw(), refresh, "Refresh", chart))
     display(refresh, chart)
-    draw()
+    if AUTO:
+        # Headless: wait for the end of the run's readings, so the saved notebook has them.
+        rows = []
+        for _ in range(CHART_REFRESH_MINUTES * 60 // CHART_REFRESH_SECONDS):
+            rows = _call(read) or []
+            if _readings_complete(recorded, rows):
+                break
+            time.sleep(CHART_REFRESH_SECONDS)
+        draw(rows)
+    elif not draw(waiting=True):
+        threading.Thread(target=keep_reading, daemon=True).start()
 
 
 # --- Optional: sweep --------------------------------------------------------------------
@@ -870,11 +1146,13 @@ def sweep() -> None:
     button = _button("Start sweep", style="warning")
     display(widgets.HTML(f"<b>1.</b> Tick the variants to train in <b>{_label()}</b> (each adds to step 4's settings):"),
             widgets.VBox(boxes))
-    max_nodes = config["pool"]["max_nodes"]
+    max_nodes = _at_once(config)
     if max_nodes < 2:
-        display(_box("warn", f"The pool may only start {max_nodes} node, so the variants will run one after another.",
-                     "To run them side by side, set <code>max_nodes</code> under <code>[pool]</code> in "
-                     "<code>yd-training.toml</code> to the number of variants, then click Apply in step 3 again."))
+        how = ("set <code>agents</code> and <code>max_gpus</code> under <code>[ycs]</code>" if _cloud() == "ycs"
+               else "set <code>max_nodes</code> under <code>[pool]</code>")
+        display(_box("warn", f"Only {max_nodes} variant can train at a time, so they will run one after another.",
+                     f"To run them side by side, {how} in <code>yd-training.toml</code> to the number of variants, "
+                     "then click Apply in step 3 again."))
     display(_box("info", "Clicking Start sweep will:",
                  f"• start one {_machine(config)} per variant ({SETUPS[_cloud()]['price']} an hour each), "
                  f"up to {max_nodes} at once, each wherever there's capacity;<br>"
@@ -929,7 +1207,11 @@ def clean_up() -> None:
     """Optional: remove everything step 3 made in the chosen cloud. Never automatic."""
     config = _config()
     name = _cloud()
-    if name == "aws":
+    if name == "ycs":
+        what = (f"the cluster, its VPC {configure_ycs.NAME}, the Lambda, the worker pool, the AWS credential, "
+                f"the IAM roles and IAM user {config['iam_user']}")
+        kept = "The Hugging Face repository is not touched. It takes about 15 minutes."
+    elif name == "aws":
         what = f"the pools, templates, security groups, AWS credential and IAM user {config['iam_user']}"
         kept = "Your VPCs and the Hugging Face repository are not touched."
     else:
@@ -952,7 +1234,9 @@ def clean_up() -> None:
         with result:
             client = make_client()
             try:
-                if name == "aws":
+                if name == "ycs":
+                    configure_ycs.teardown(client, ycs_cluster.Ycs(), config, NAMESPACE)
+                elif name == "aws":
                     configure.teardown(client, config, NAMESPACE, config["target"]["worker_tag"])
                 else:
                     gcloud = configure_gcp.Gcloud(configure_gcp.project_of(config))

@@ -1,0 +1,54 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListClusters",
+      "Effect": "Allow",
+      "Action": "eks:ListClusters",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ProvisionTheCluster",
+      "Effect": "Allow",
+      "Action": [
+        "eks:CreateCluster",
+        "eks:DescribeCluster",
+        "eks:DeleteCluster",
+        "eks:TagResource",
+        "eks:UntagResource",
+        "eks:CreateAccessEntry",
+        "eks:DescribeAccessEntry",
+        "eks:DeleteAccessEntry",
+        "eks:ListAccessEntries",
+        "eks:AssociateAccessPolicy",
+        "eks:DisassociateAccessPolicy",
+        "eks:ListAssociatedAccessPolicies"
+      ],
+      "Resource": [
+        "arn:aws:eks:REGION:ACCOUNT_ID:cluster/yd-*",
+        "arn:aws:eks:REGION:ACCOUNT_ID:access-entry/yd-*/*"
+      ]
+    },
+    {
+      "Sid": "HandTheClusterItsRoles",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": ["CLUSTER_ROLE_ARN", "NODE_ROLE_ARN"]
+    },
+    {
+      "Sid": "FirstClusterInTheAccount",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/aws-service-role/eks.amazonaws.com/*",
+        "arn:aws:iam::ACCOUNT_ID:role/aws-service-role/elasticloadbalancing.amazonaws.com/*"
+      ]
+    },
+    {
+      "Sid": "InstallTheConnector",
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": "LAMBDA_ARN"
+    }
+  ]
+}

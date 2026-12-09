@@ -1,0 +1,102 @@
+# Bundled into the Lambda package (see render.py, handler.py). The image and GATEWAY_WS_URL below
+# are placeholders patched at apply time: the image from the invocation event's version tag and
+# the Lambda's environment (see handler.py), GATEWAY_WS_URL from the invocation event. The
+# connector's token goes in a Secret, which render.py adds, rather than in the Deployment.
+#
+# The applier's own execution role has no cluster access of its own - Namespace is cluster-scoped,
+# so applying it (like the ClusterRole/ClusterRoleBinding below) depends on whatever EKS access
+# entry Role the cluster grants the applier actually including that permission.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: yellowdog-connector
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: yellowdog-connector
+  namespace: yellowdog-connector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: connector-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: yellowdog-connector
+    namespace: yellowdog-connector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: connector-exec
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods/portforward"]
+    # "get" is needed too, not just "create": kubectl's newer WebSocket-based
+    # remotecommand/port-forward protocol (v4/v5.channel.k8s.io) issues a GET
+    # to upgrade, falling back to the legacy SPDY protocol (a POST) only if
+    # that GET is rejected.
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: connector-exec
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: connector-exec
+subjects:
+  - kind: ServiceAccount
+    name: yellowdog-connector
+    namespace: yellowdog-connector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: connector-cluster-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: yellowdog-connector
+    namespace: yellowdog-connector
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: connector
+  namespace: yellowdog-connector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: yellowdog-connector
+  template:
+    metadata:
+      labels:
+        app: yellowdog-connector
+    spec:
+      serviceAccountName: yellowdog-connector
+      # yd-training: the connector image is built for amd64 only.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      containers:
+        - name: connector
+          image: PLACEHOLDER
+          args: ["connector"]
+          env:
+            - name: GATEWAY_WS_URL
+              value: PLACEHOLDER
+            - name: CONNECTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: connector-token
+                  key: token

@@ -48,9 +48,11 @@ class CloudEntriesTest(unittest.TestCase):
 
     def test_each_cloud_names_only_a_worker_tag_and_a_template(self):
         clouds = yd_common.clouds()
-        self.assertEqual(sorted(clouds), ["aws", "gcp"])
-        for name, entry in clouds.items():
-            self.assertEqual(sorted(entry), ["multinode_template", "worker_tag"], name)
+        self.assertEqual(sorted(clouds), ["aws", "gcp", "ycs"])
+        for name in ("aws", "gcp"):
+            self.assertEqual(sorted(clouds[name]), ["multinode_template", "worker_tag"], name)
+        # A cluster: its agents run each task as a pod, and there are no VMs to place together.
+        self.assertEqual(clouds["ycs"], {"worker_tag": "yd-training-ycs", "runner": "kubernetes"})
 
     def test_tags_dont_overlap_so_a_task_reaches_only_its_cloud(self):
         tags = [entry["worker_tag"] for entry in yd_common.clouds().values()]
@@ -58,7 +60,7 @@ class CloudEntriesTest(unittest.TestCase):
             self.assertFalse([t for t in tags if t != tag and t.startswith(f"{tag}-")], tag)
 
     def test_an_unknown_cloud_lists_the_known_ones(self):
-        with self.assertRaisesRegex(SystemExit, "there is: aws, gcp"):
+        with self.assertRaisesRegex(SystemExit, "there is: aws, gcp, ycs"):
             yd_common.cloud("azure")
 
     def test_the_setup_scripts_name_things_as_the_entries_say(self):

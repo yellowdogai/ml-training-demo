@@ -1,0 +1,406 @@
+#!/bin/sh
+# The YellowDog agent's "pod" task type in the YCS cluster: runs the task as a pod of
+# its own on a GPU node, or for a multi-node run as one pod per node, and reports the
+# pods' output and exit code as the task's.
+#
+# Adapted from kubectl-run in YellowDog's yellowdog-agent example, which runs a task
+# with `kubectl run`. That can't ask for a GPU or pass on the task's environment, so
+# this creates the pods from templates instead. The cluster holds the templates (the
+# pod-run ConfigMap, from ycs_cluster.pod_templates), so whoever sends a task chooses
+# only among them: no task can give its pods another image, service account or Secret.
+#
+# The task's environment (train.py sets it; see ycs_cluster.pod_task):
+#   YD_POD_SCRIPT the bash script each pod runs, as base64.
+#   YD_POD_ENV    the names of the variables in this environment the pods get, such as
+#                 HF_TOKEN. They go in a Secret named like each pod, with the script,
+#                 which the pod loads, so none of them, the token included, is in a
+#                 pod's spec or on a command line.
+#   YD_POD_GPU    1 for a GPU each (the default), 0 for none.
+#   YD_POD_NODES  how many pods, at most the template's max-nodes: above 1, a multi-node
+#                 run, with a headless Service that gives each pod a DNS name,
+#                 <run>-<rank>.<run>, and a NetworkPolicy that lets them reach each other.
+#   YD_POD_MAIN_ONLY  of those names, the ones only rank 0 gets, such as HF_TOKEN.
+# In the templates, __POD__ becomes the pod's name, __RANK__ its rank, __RUN__ the
+# run's name, which all its pods share, and __OWNER__ and __OWNER_UID__ this agent's
+# pod. The agent sets YD_TASK_ID. The agent's Deployment sets POD_NAME and POD_UID:
+# everything made here is owned by that pod, so if the agent's pod goes, taking this
+# script with it, Kubernetes deletes the run's pods, Secrets, Service and policy too.
+
+set -u
+
+# Copied in by the agent pod's init container. YD_KUBECTL and YD_TEMPLATES are for the tests.
+KUBECTL="${YD_KUBECTL:-/opt/yd-training/bin/kubectl}"
+TEMPLATES="${YD_TEMPLATES:-/etc/yd-training}"
+
+if [ -z "${YD_TASK_ID:-}" ] || [ -z "${YD_POD_SCRIPT:-}" ]; then
+  echo "YD_TASK_ID and YD_POD_SCRIPT must be set: is this a yd-training task?" >&2
+  exit 1
+fi
+# Plain base64 on one line, so it goes in the Secret's JSON as it is.
+case "$YD_POD_SCRIPT" in
+  *[!A-Za-z0-9+/=]*) echo "YD_POD_SCRIPT must be base64" >&2; exit 1 ;;
+esac
+if [ -z "${POD_NAME:-}" ] || [ -z "${POD_UID:-}" ]; then
+  echo "POD_NAME and POD_UID must be set: the agent's Deployment sets them" >&2
+  exit 1
+fi
+NODES="${YD_POD_NODES:-1}"
+MAX_NODES="$(cat "$TEMPLATES/max-nodes" 2>/dev/null || echo 1)"
+case "$NODES" in
+  ''|*[!0-9]*|0) echo "YD_POD_NODES must be a whole number above 0, not '$NODES'" >&2; exit 1 ;;
+esac
+if [ "$NODES" -gt "$MAX_NODES" ]; then
+  echo "YD_POD_NODES is $NODES, but this cluster allows at most $MAX_NODES ([ycs] max_gpus)" >&2
+  exit 1
+fi
+case "${YD_POD_GPU:-1}" in
+  1) KIND=gpu ;;
+  0) KIND=cpu ;;
+  *) echo "YD_POD_GPU must be 1 or 0, not '$YD_POD_GPU'" >&2; exit 1 ;;
+esac
+if [ "$NODES" -gt 1 ]; then POD_TEMPLATE="$TEMPLATES/pod-$KIND-n.json"; else POD_TEMPLATE="$TEMPLATES/pod-$KIND-1.json"; fi
+for template in "$POD_TEMPLATE" "$TEMPLATES/service.json" "$TEMPLATES/network-policy.json"; do
+  if [ ! -r "$template" ]; then
+    echo "no template $template: run configure_ycs.py to bring the cluster up to date" >&2
+    exit 1
+  fi
+done
+
+# Named from the task's ID: short, and always a valid name. One pod is named that;
+# a multi-node run's pods add their rank.
+RUN="yd-task-$(printf '%s' "$YD_TASK_ID" | sha1sum | cut -c1-20)"
+pod_name() {
+  if [ "$NODES" -gt 1 ]; then echo "$RUN-$1"; else echo "$RUN"; fi
+}
+PODS=""
+rank=0
+while [ "$rank" -lt "$NODES" ]; do
+  PODS="$PODS $(pod_name "$rank")"
+  rank=$((rank + 1))
+done
+OWNERS="[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"name\":\"$POD_NAME\",\"uid\":\"$POD_UID\"}]"
+
+# How long the pods may wait for nodes, and for their image: then the task fails,
+# rather than hold a node that bills while it waits for another that never comes.
+PENDING_LIMIT=$(( $(cat "$TEMPLATES/pending-minutes" 2>/dev/null || echo 15) * 60 ))
+PULL_LIMIT=300
+# How long each pod may run: the task's own limit (YD_POD_DEADLINE, its time limit and
+# a margin), at most the template's. Kubernetes stops a pod then, even if this script
+# isn't there to.
+MAX_DEADLINE="$(grep -o '"activeDeadlineSeconds":[0-9]*' "$POD_TEMPLATE" | cut -d: -f2)"
+DEADLINE="${MAX_DEADLINE:-0}"
+case "${YD_POD_DEADLINE:-}" in
+  ''|*[!0-9]*) ;;
+  *) [ -n "$MAX_DEADLINE" ] && [ "$YD_POD_DEADLINE" -gt 0 ] && [ "$YD_POD_DEADLINE" -lt "$MAX_DEADLINE" ] && DEADLINE="$YD_POD_DEADLINE" ;;
+esac
+
+FOLLOWERS=""
+cleanup() {
+  for pod in $PODS; do
+    "$KUBECTL" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1
+    "$KUBECTL" delete secret "$pod" --ignore-not-found >/dev/null 2>&1
+  done
+  if [ "$NODES" -gt 1 ]; then
+    "$KUBECTL" delete service "$RUN" --ignore-not-found >/dev/null 2>&1
+    "$KUBECTL" delete networkpolicy "$RUN" --ignore-not-found >/dev/null 2>&1
+  fi
+  # The task's readings: the agent reports nothing between tasks.
+  [ -z "${METRICS_DIR:-}" ] || rm -f "$METRICS_DIR"/rank*
+}
+stop_followers() {
+  # shellcheck disable=SC2086 # a list of process IDs
+  [ -z "$FOLLOWERS" ] || kill $FOLLOWERS >/dev/null 2>&1
+}
+# YellowDog aborting the task (a timeout, or a cancel) stops the pods too.
+abort() {
+  echo "=== task aborted: deleting$PODS"
+  stop_followers
+  cleanup
+  exit 143
+}
+trap abort INT TERM
+
+pause() {
+  # In the background, so an abort is handled at once rather than after the sleep.
+  sleep "$1" &
+  wait $!
+}
+
+field() { "$KUBECTL" get pod "$1" -o jsonpath="$2" 2>/dev/null; }
+
+# A pod's phase; Gone once Kubernetes says there's no such pod. When it can't say,
+# after a few tries, Unknown: a passing API error mustn't end a healthy run.
+phase() {
+  tries=0
+  while :; do
+    if out="$("$KUBECTL" get pod "$1" -o jsonpath='{.status.phase}' 2>&1)"; then
+      if [ -n "$out" ]; then echo "$out"; return; fi
+    else
+      case "$out" in *NotFound*|*"not found"*) echo Gone; return ;; esac
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -ge 3 ]; then echo Unknown; return; fi
+    sleep 2
+  done
+}
+
+exit_code() {
+  code="$(field "$1" '{.status.containerStatuses[0].state.terminated.exitCode}')"
+  if [ -n "$code" ] && [ "$code" != 0 ]; then echo "$code"; else echo 1; fi
+}
+
+# A pod ended before the run could: say why, stop the rest, and fail the task.
+fail_run() {
+  if [ "$2" = Gone ]; then
+    echo "=== pod $1 is gone" >&2
+    code=1
+  else
+    code="$(exit_code "$1")"
+    echo "=== pod $1 exited $code" >&2
+  fi
+  [ "$NODES" -gt 1 ] && echo "=== stopping the run's other pods" >&2
+  stop_followers
+  cleanup
+  wait
+  exit "$code"
+}
+
+contains() {
+  case " $1 " in *" $2 "*) return 0 ;; esac
+  return 1
+}
+
+# --- What an earlier task of this agent left -------------------------------------------
+# This agent runs one task at a time, so any task pod it owns now is left over: from a
+# task whose pod-run was killed without its cleanup, as when the agent's container
+# restarts. Delete them, with their Secrets, Service and policy, which are named alike.
+"$KUBECTL" get pods -l "yellowdog.ai/task-type=pod" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.ownerReferences[0].uid}{"\n"}{end}' 2>/dev/null |
+  while read -r name owner; do
+    [ -n "$name" ] && [ "$owner" = "$POD_UID" ] || continue
+    run="$(printf '%s' "$name" | sed 's/^\(yd-task-[0-9a-f]\{20\}\)-[0-9][0-9]*$/\1/')"
+    echo "=== deleting $name, left by an earlier task of this agent"
+    "$KUBECTL" delete pod "$name" --ignore-not-found --wait=false >/dev/null 2>&1
+    "$KUBECTL" delete secret "$name" --ignore-not-found >/dev/null 2>&1
+    "$KUBECTL" delete service "$run" --ignore-not-found >/dev/null 2>&1
+    "$KUBECTL" delete networkpolicy "$run" --ignore-not-found >/dev/null 2>&1
+  done
+
+now() { date +%s; }
+
+# Where split_metrics keeps the pods' latest readings: the agent runs one task at a
+# time, so they're this task's. None if the directory can't be made.
+METRICS_DIR="${YD_METRICS_DIR:-/data/metrics}"
+mkdir -p "$METRICS_DIR" 2>/dev/null && rm -f "$METRICS_DIR"/rank* || METRICS_DIR=""
+
+# The pods waited too long for nodes or their image: say why, and fail the task.
+give_up() {
+  echo "=== $1" >&2
+  [ -z "${2:-}" ] || echo "  $2" >&2
+  stop_followers
+  cleanup
+  exit 1
+}
+
+# --- Each pod's Secret: the script, and the variables YD_POD_ENV names -----------------
+# Rank 0 gets them all; the other ranks only train, so get none of YD_POD_MAIN_ONLY.
+# Made from a manifest on kubectl's standard input, so no value is on a command line.
+secret() {
+  pod="$1" rank="$2"
+  printf '{"apiVersion":"v1","kind":"Secret","type":"Opaque","metadata":{"name":"%s",' "$pod"
+  printf '"labels":{"app.kubernetes.io/part-of":"yd-training"},"ownerReferences":%s},"data":{' "$OWNERS"
+  printf '"YD_TASK_SCRIPT":"%s"' "$YD_POD_SCRIPT"
+  sep=","
+  for name in ${YD_POD_ENV:-}; do
+    # Names only; and none of this script's own, so a task can't replace its script.
+    case "$name" in [!A-Za-z_]*|*[!A-Za-z0-9_]*|YD_*) continue ;; esac
+    if [ "$rank" -gt 0 ] && contains "${YD_POD_MAIN_ONLY:-}" "$name"; then
+      continue
+    fi
+    eval "value=\${$name:-}"
+    printf '%s"%s":"%s"' "$sep" "$name" "$(printf '%s' "$value" | base64 | tr -d '\n')"
+    sep=","
+  done
+  printf '}}'
+}
+rank=0
+for pod in $PODS; do
+  secret "$pod" "$rank" | "$KUBECTL" create -f - >/dev/null || { cleanup; exit 1; }
+  rank=$((rank + 1))
+done
+
+# --- The Service and NetworkPolicy, then the pods --------------------------------------
+fill() {
+  sed -e "s/__POD__/$1/g" -e "s/__RANK__/$2/g" -e "s/__RUN__/$RUN/g" \
+    -e "s/__OWNER__/$POD_NAME/g" -e "s/__OWNER_UID__/$POD_UID/g" \
+    -e "s/\"activeDeadlineSeconds\":[0-9]*/\"activeDeadlineSeconds\":$DEADLINE/"
+}
+if [ "$NODES" -gt 1 ]; then
+  for template in service network-policy; do
+    if ! fill "" "" < "$TEMPLATES/$template.json" | "$KUBECTL" create -f - >/dev/null; then
+      cleanup
+      exit 1
+    fi
+  done
+fi
+create_pod() {
+  if ! fill "$1" "$2" < "$POD_TEMPLATE" | "$KUBECTL" create -f - >/dev/null; then
+    cleanup
+    exit 1
+  fi
+  "$KUBECTL" annotate pod "$1" "yellowdog.ai/task-id=$YD_TASK_ID" >/dev/null 2>&1
+}
+if [ "$NODES" -gt 1 ]; then
+  echo "=== pods$PODS: waiting for $NODES GPU nodes in one zone (new ones take a few minutes)"
+else
+  echo "=== pod $RUN: waiting for a GPU node (a new one takes a few minutes)"
+fi
+# Rank 0 first, and the others once it has a node: then its zone is settled, and
+# theirs are found there. Asked for all at once, new nodes can start in different
+# zones, and the ones that don't match rank 0's sit idle while more are found.
+MAIN="$(pod_name 0)"
+STARTED="$(now)"
+create_pod "$MAIN" 0
+if [ "$NODES" -gt 1 ]; then
+  waited=0
+  while [ -z "$(field "$MAIN" '{.spec.nodeName}')" ]; do
+    state="$(phase "$MAIN")"
+    case "$state" in Failed|Gone) fail_run "$MAIN" "$state" ;; esac
+    if [ $(( $(now) - STARTED )) -ge "$PENDING_LIMIT" ]; then
+      give_up "no GPU node for $MAIN in $((PENDING_LIMIT / 60)) minutes" \
+        "$(field "$MAIN" '{.status.conditions[?(@.type=="PodScheduled")].message}')"
+    fi
+    pause 5
+    waited=$((waited + 5))
+    if [ $((waited % 60)) -eq 0 ]; then
+      echo "  $MAIN still waiting for a node after ${waited}s: $(field "$MAIN" '{.status.conditions[?(@.type=="PodScheduled")].message}')"
+    fi
+  done
+  echo "=== $MAIN has a node: starting the other ranks in its zone"
+  rank=1
+  while [ "$rank" -lt "$NODES" ]; do
+    create_pod "$(pod_name "$rank")" "$rank"
+    rank=$((rank + 1))
+  done
+fi
+
+# --- Until every pod has started -----------------------------------------------------
+# Pending covers both waiting for a node and pulling the image. A multi-node run
+# trains only once all its pods run, so it waits for the last; but a pod that fails
+# or goes meanwhile ends the run at once.
+waited=0
+PULLING_SINCE=""
+while :; do
+  pending=""
+  pull_failing=""
+  for pod in $PODS; do
+    state="$(phase "$pod")"
+    case "$state" in
+      Failed|Gone) fail_run "$pod" "$state" ;;
+      Pending|Unknown)
+        pending="$pending $pod"
+        reason="$(field "$pod" '{.status.containerStatuses[0].state.waiting.reason}')"
+        message="$(field "$pod" '{.status.containerStatuses[0].state.waiting.message}')"
+        case "$reason" in
+          # Kubernetes retries a pull, and a busy registry often answers the next time.
+          ErrImagePull|ImagePullBackOff)
+            pull_failing="$pod: $reason: $message"
+            ;;
+          InvalidImageName|CreateContainerConfigError|CreateContainerError)
+            give_up "pod $pod can't start: $reason" "$message"
+            ;;
+        esac
+        ;;
+    esac
+  done
+  [ -n "$pending" ] || break
+  if [ -n "$pull_failing" ]; then
+    PULLING_SINCE="${PULLING_SINCE:-$(now)}"
+    if [ $(( $(now) - PULLING_SINCE )) -ge "$PULL_LIMIT" ]; then
+      give_up "the task's image hasn't pulled in $((PULL_LIMIT / 60)) minutes" "$pull_failing"
+    fi
+  else
+    PULLING_SINCE=""
+  fi
+  if [ $(( $(now) - STARTED )) -ge "$PENDING_LIMIT" ]; then
+    give_up "the pods haven't all started in $((PENDING_LIMIT / 60)) minutes:$pending" \
+      "$(field "$(echo $pending | cut -d' ' -f1)" '{.status.conditions[?(@.type=="PodScheduled")].message}')"
+  fi
+  pause 10
+  waited=$((waited + 10))
+  if [ $((waited % 60)) -eq 0 ]; then
+    for pod in $pending; do
+      why="$(field "$pod" '{.status.containerStatuses[0].state.waiting.reason}')"
+      echo "  $pod still pending after ${waited}s: ${why:-$(field "$pod" '{.status.conditions[?(@.type=="PodScheduled")].message}')}"
+    done
+  fi
+done
+for pod in $PODS; do
+  echo "=== pod $pod is running on $(field "$pod" '{.spec.nodeName}')"
+done
+
+# --- Their output, until they end ----------------------------------------------------
+# A long run can outlast one log stream, so pick it up again while the pod still runs.
+# A multi-node run's other ranks are marked, as "[rank 1] ...".
+# A pod's output, as the task's; except its "@@yd-metrics name=value ..." lines, its
+# node's CPU, RAM and GPU use (run_task.sh), which go to a file per rank, the latest
+# only, for the agent's metrics script (ycs/agent/metrics.sh) to report.
+# A shell loop, not awk: Ubuntu's awk (mawk) reads a pipe in large blocks, so a live
+# stream's lines would wait in its buffer until the pod ended.
+split_metrics() (
+  prefix="$1" file="${METRICS_DIR:+$METRICS_DIR/rank$2}"
+  set -f   # the readings are split on spaces, never expanded as file names
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "@@yd-metrics "*)
+        [ -n "$file" ] || continue
+        # shellcheck disable=SC2086 # one word per reading
+        printf '%s\n' ${line#@@yd-metrics } | sed 's/=/ /' > "$file.new" && mv -f "$file.new" "$file"
+        ;;
+      *) printf '%s%s\n' "$prefix" "$line" ;;
+    esac
+  done
+)
+follow() {
+  pod="$1" prefix="$2" rank="$3" since=""
+  while :; do
+    # shellcheck disable=SC2086 # since is empty or one flag
+    "$KUBECTL" logs -f "$pod" $since 2>&1 | split_metrics "$prefix" "$rank"
+    case "$(phase "$pod")" in
+      Succeeded|Failed|Gone) break ;;
+    esac
+    since="--since=15s"
+    pause 2
+  done
+}
+rank=0
+for pod in $PODS; do
+  if [ "$rank" -eq 0 ]; then prefix=""; else prefix="[rank $rank] "; fi
+  follow "$pod" "$prefix" "$rank" &
+  FOLLOWERS="$FOLLOWERS $!"
+  rank=$((rank + 1))
+done
+
+# Done when every pod has succeeded, or when any fails: the others can't finish
+# without it, so they're stopped rather than left to time out.
+while :; do
+  running=0
+  for pod in $PODS; do
+    state="$(phase "$pod")"
+    case "$state" in
+      Succeeded) ;;
+      Failed|Gone)
+        pause 3   # the failed pod's own output first
+        fail_run "$pod" "$state"
+        ;;
+      *) running=$((running + 1)) ;;
+    esac
+  done
+  [ "$running" -gt 0 ] || break
+  pause 2
+done
+# Every pod succeeded: their output streams end by themselves.
+wait
+echo "=== pod$( [ "$NODES" -gt 1 ] && echo s)$PODS exited 0"
+cleanup
+exit 0

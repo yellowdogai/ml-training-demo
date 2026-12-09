@@ -1,0 +1,30 @@
+# The YellowDog agent's configuration in the YCS cluster, as in YellowDog's
+# yellowdog-agent example. Its token, platform URL and task type come from the
+# deployment's environment (YDA_* variables), which configure_ycs.py sets.
+yda:
+  # Not a cloud instance YellowDog started: the pod registers itself with a configured worker pool.
+  provider: "ON_PREMISE"
+
+  # Unique within the worker pool. A restarted pod has a new name, so registers as a new node.
+  instanceId: "${POD_NAME}"
+
+  instanceType: "kubernetes-pod"
+
+  # The worker pool token, from the pod's YDA_TOKEN. It must be in this file: the
+  # agent's bootstrapper only skips probing for a cloud's metadata service, which a
+  # pod can't reach, when this file has a token line.
+  token: "${YDA_TOKEN}"
+
+  createWorkers:
+    # One worker per agent pod: each runs one task at a time, as a pod of its own.
+    targetType: PER_NODE
+    targetCount: 1
+
+  # The script the agent runs every 15 seconds when its worker pool has metrics on, as the
+  # package's own default configuration sets it; this file replaces that one. With
+  # [metrics] enabled, configure_ycs.py mounts ycs/agent/metrics.sh here, which reports
+  # the task pods' GPU nodes.
+  metrics:
+    script-path: "/opt/yellowdog/agent/bin/metrics.sh"
+
+logging.pattern.console: "Worker [%10.10thread] %-5level [%40logger{40}] %message [%class{0}:%method\\(\\):%line]%n"

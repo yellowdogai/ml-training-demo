@@ -63,7 +63,7 @@ class MeasurementsTest(unittest.TestCase):
         node_metrics.measurements("ns", {MAIN: "main"}, START, END)
         path, params = self.calls[-1]
         self.assertEqual(path, "/metrics/tracks/t1/measurements")
-        self.assertEqual(params["metrics"], list(node_metrics.GPU_METRICS))
+        self.assertEqual(params["metrics"], [*node_metrics.GPU_METRICS, *node_metrics.SUMMARY_METRICS])
         self.assertEqual(params["timestamp.min"], "2026-12-04T14:50:59Z")
         self.assertEqual(params["timestamp.max"], "2026-12-04T14:55:01Z")
         self.assertEqual(self.calls[0], ("/metrics/tracks", {"namespaces": "ns"}))
@@ -88,3 +88,35 @@ class RunNodesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterRanksTest(unittest.TestCase):
+    """A YCS run's readings: one agent's track, rank 1's under rank1- names."""
+
+    def test_each_rank_becomes_a_node_of_its_own(self):
+        calls = []
+
+        def get(url, params, timeout, auth):
+            path = url.split("/api", 1)[1]
+            calls.append(params)
+            if path == "/metrics/tracks":
+                return SimpleNamespace(json=lambda: {"items": [{"id": "t1", "tags": {"node-id": MAIN}}]},
+                                       raise_for_status=lambda: None)
+            points = [{"metric": "gpu-utilization-percentage", "timestamp": "2026-12-04T14:53:11Z", "averageValue": 90.0},
+                      {"metric": "rank1-gpu-utilization-percentage", "timestamp": "2026-12-04T14:53:11Z", "averageValue": 80.0}]
+            # As the API does: only the metrics asked for, and at most 10 of them.
+            assert len(params["metrics"]) <= node_metrics.METRICS_PER_REQUEST
+            asked = [point for point in points if point["metric"] in params["metrics"]]
+            return SimpleNamespace(json=lambda: asked, raise_for_status=lambda: None)
+
+        with mock.patch.object(node_metrics.requests, "get", side_effect=get), \
+                mock.patch.dict(os.environ, {"YD_KEY": "k", "YD_SECRET": "s", "YD_URL": "https://example.test/api"}):
+            rows = node_metrics.measurements("ns", {MAIN: "node"}, START, END, ranks=2)
+        asked = [name for params in calls[1:] for name in params["metrics"]]
+        self.assertEqual(len(calls), 3)   # the tracks, then 12 names in two batches
+        self.assertEqual(len(asked), len(set(asked)))
+        self.assertIn("rank1-gpu-utilization-percentage", asked)
+        self.assertIn("rank1-ram-utilization-percentage", asked)
+        self.assertEqual([(r["node"], r["role"], r["metric"], r["value"]) for r in rows],
+                         [(f"{MAIN}/rank 0", "rank 0", "gpu-utilization-percentage", 90.0),
+                          (f"{MAIN}/rank 1", "rank 1", "gpu-utilization-percentage", 80.0)])

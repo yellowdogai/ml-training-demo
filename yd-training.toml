@@ -6,6 +6,7 @@
 #   [metrics]    performance monitoring on every node, in every cloud
 #   [aws]        what configure.py sets up in AWS
 #   [gcp]        what configure_gcp.py sets up in Google Cloud
+#   [ycs]        what configure_ycs.py sets up: an EKS cluster from YellowDog's cluster service
 
 # --- What train.py runs on ------------------------------------------------------------
 #
@@ -14,6 +15,7 @@
 #
 #   worker_tag          single-node runs go to the standing worker pool with this tag
 #   multinode_template  --nodes 2: a pool for each run, from this compute requirement template
+#   runner              "kubernetes": the pool's agents run each task as a pod (ycs_cluster.py)
 #
 # train.py has no code for any one cloud. To switch clouds, pass another --cloud.
 # To add a cloud (or a second AWS account, or other GPUs), add an entry here and
@@ -25,6 +27,12 @@ multinode_template = "yd-training-multinode-aws"
 [clouds.gcp]
 worker_tag = "yd-training-gcp"
 multinode_template = "yd-training-multinode-gcp"
+
+# A Kubernetes cluster rather than VMs (configure_ycs.py, [ycs] below). --nodes 2 needs no
+# template here: the run is a pod on each of two GPU nodes in the cluster.
+[clouds.ycs]
+worker_tag = "yd-training-ycs"
+runner = "kubernetes"
 
 # --- Single-node runs: each cloud's standing worker pool ------------------------------
 #
@@ -119,3 +127,57 @@ public_ip = true
 provisioner = "yd-training-provisioner"
 node_account = "yd-training-node"
 credential = "yd-training/yd-training-gcp"
+
+# --- YellowDog's cluster service (YCS): python configure_ycs.py -----------------------
+[ycs]
+# YCS makes EKS clusters; configure_ycs.py makes one here, in a VPC of its own, and it
+# stands until configure_ycs.py --teardown.
+region = "eu-west-2"
+cluster = "yd-training"           # its name in YellowDog, in YD_NAMESPACE
+vpc_cidr = "10.42.0.0/16"
+zones = 3                         # cluster subnets in up to this many zones offering instance_types
+
+# GPU nodes: EKS Auto Mode starts one when a task pod asks for a GPU, of the cheapest
+# of these types with capacity, and removes it once idle.
+# Several, as GPU capacity often runs out: each has 1 GPU, cheapest first.
+instance_types = [
+    "g4dn.xlarge",   # NVIDIA T4, 16 GB
+    "g6.xlarge",     # NVIDIA L4, 24 GB
+    "g5.xlarge",     # NVIDIA A10G, 24 GB
+    "g6.2xlarge",
+    "g5.2xlarge",
+]
+max_gpus = 2                      # the most GPUs at once, and so the cost ceiling: --nodes 2 needs 2
+idle_node_minutes = 5
+pending_minutes = 15              # a task fails if its pods have no GPU node by then
+
+# The YellowDog agent in the cluster. Each agent runs one task at a time, as a pod of
+# its own. agent_image is built from ycs/agent/Dockerfile and holds no token: the
+# agent gets one from a Kubernetes Secret. Pinned by digest, so a moved tag can't
+# change what runs.
+agents = 1
+kubernetes_namespace = "yd-training"
+agent_image = "docker.io/yellowdogco/agent-public:20.5.3@sha256:ccf77dee71ee527c2e3b10d91125cfd18c37d1946a38e289568457e95a0b09f6"
+# kubectl for pod-run, copied into the agent pod. Pinned by digest, as every image here
+# is: kubectl runs with the agent's credentials, and the task image gets HF_TOKEN.
+kubectl_image = "docker.io/alpine/kubectl:1.35.4@sha256:9ccd823647622b620dce092d0f1406b8b41d152ce08ac963e3d4683770b14dfd"
+# What a task runs in. run_task.sh installs Python and PyTorch, as on a VM.
+task_image = "docker.io/nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2"
+# YellowDog's cluster connector, which YCS's Lambda installs: registry/repository, and
+# the tag YCS asks for, blank for its default, latest. A public copy of YellowDog's image.
+connector_image = "docker.io/yellowdogco/cluster-connector-public"
+# connector_version = ""
+# The connector runs as cluster-admin, so the Lambda pins it by digest, whatever tag
+# YCS asks for. To move to a newer connector, set the new image's digest here, run
+# configure_ycs.py, and replace the cluster (--replace-cluster).
+connector_digest = "sha256:d6d8ec1c8bc97a5c2e2efc2196c22d901e87f74fbe800bc61aa894d7d4cec7d5"
+# Where YellowDog's proxy to the cluster is, for kubectl, if YCS doesn't give a kubeconfig:
+# <proxy_url>/cluster/<cluster id>/proxy. YellowDog's production API.
+proxy_url = "https://api.yellowdog.ai"
+# Where the agents in the cluster register with YellowDog, as the agent installer
+# sets it for VMs. Not the SDK's portal URL, which doesn't serve the agent API.
+agent_url = "https://api.yellowdog.ai"
+
+# The IAM user YCS works as, and where its access key is kept, as keyring/credential.
+iam_user = "yd-training-ycs-provisioner"
+credential = "yd-training/yd-training-ycs"

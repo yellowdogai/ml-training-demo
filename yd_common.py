@@ -44,6 +44,19 @@ def node_user_data(script: Path, metrics: bool) -> str:
     return text if metrics else METRICS_BLOCK.sub("", text)
 
 
+# The GPU metrics script itself, inside that part: the heredoc worker-userdata.sh writes it from.
+METRICS_SCRIPT = re.compile(r"<<'YD_METRICS'\n(.*?)^YD_METRICS\n", re.S | re.M)
+
+
+def gpu_metrics_script(script: Path) -> str:
+    """The script that prints a node's GPU metrics, as worker-userdata.sh installs it on
+    VMs: the one copy, which a YCS task pod runs too, so the two report alike."""
+    found = METRICS_SCRIPT.search(script.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    if not found:
+        raise RuntimeError(f"{script.name} has lost its YD_METRICS script")
+    return found.group(1)
+
+
 def clouds(path: Path = CONFIG) -> dict[str, dict]:
     """yd-training.toml's [clouds.*]: for each, the YellowDog names train.py uses there."""
     found = load_toml(path).get("clouds", {})
@@ -53,12 +66,13 @@ def clouds(path: Path = CONFIG) -> dict[str, dict]:
 
 
 def cloud(name: str, path: Path = CONFIG) -> dict:
-    """One [clouds.<name>] entry: worker_tag and multinode_template, as YellowDog names them."""
+    """One [clouds.<name>] entry: worker_tag, and multinode_template where it has VMs to put close together."""
     entries = clouds(path)
     if name not in entries:
         raise SystemExit(f"no [clouds.{name}] in {path.name}; there is: {', '.join(entries)}")
     entry = entries[name]
-    missing = [key for key in ("worker_tag", "multinode_template") if not entry.get(key)]
+    needed = ("worker_tag",) if entry.get("runner") == "kubernetes" else ("worker_tag", "multinode_template")
+    missing = [key for key in needed if not entry.get(key)]
     if missing:
         raise SystemExit(f"[clouds.{name}] in {path.name} needs {', '.join(missing)}")
     return {**entry, "name": name}

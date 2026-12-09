@@ -1,0 +1,5 @@
+# Packaged into the Lambda by configure_ycs.py. The Lambda runtime has boto3 already.
+kubernetes==36.0.3
+PyYAML==6.0.3
+# Packaged ahead of the runtime's own, so it must suit the runtime's botocore, which needs <3.
+python-dateutil>=2.9,<3

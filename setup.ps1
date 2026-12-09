@@ -18,6 +18,14 @@ Set-Location $PSScriptRoot
 function Write-Step($Text) { Write-Host "`n=== $Text" -ForegroundColor Cyan }
 function Test-Command($Name) { [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
 function Assert-Success($What) { if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)" } }
+# A download, tried up to five times, a few seconds apart: Windows PowerShell 5.1's
+# Invoke-WebRequest has no retries of its own.
+function Get-Download($Uri, $OutFile) {
+    for ($attempt = 1; ; $attempt++) {
+        try { Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile; return }
+        catch { if ($attempt -ge 5) { throw }; Write-Host "download failed (try $attempt of 5); trying again"; Start-Sleep -Seconds (3 * $attempt) }
+    }
+}
 function Add-SessionPath($Folder) { if ((Test-Path $Folder) -and ($env:Path -notlike "*$Folder*")) { $env:Path = "$Folder;$env:Path" } }
 
 # Where uv and the AWS CLI install to, so this session finds them straight after.
@@ -28,8 +36,10 @@ Write-Step "uv $UvVersion (installs Python)"
 if (Test-Command uv) {
     Write-Host "already installed: $(uv --version)"
 } else {
-    $installer = Invoke-RestMethod "https://astral.sh/uv/$UvVersion/install.ps1"
-    & ([scriptblock]::Create($installer))
+    $installer = Join-Path $env:TEMP "uv-install.ps1"
+    Get-Download "https://astral.sh/uv/$UvVersion/install.ps1" $installer
+    & ([scriptblock]::Create((Get-Content -Raw $installer)))
+    Remove-Item $installer
     Add-SessionPath (Join-Path $HOME ".local\bin")
 }
 
@@ -45,7 +55,7 @@ if (Test-Command aws) {
     Add-SessionPath "C:\Program Files\Amazon\AWSCLIV2"
 } else {
     $msi = Join-Path $env:TEMP "AWSCLIV2.msi"
-    Invoke-WebRequest "https://awscli.amazonaws.com/AWSCLIV2.msi" -OutFile $msi
+    Get-Download "https://awscli.amazonaws.com/AWSCLIV2.msi" $msi
     Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /passive" -Wait
     Remove-Item $msi
     Add-SessionPath "C:\Program Files\Amazon\AWSCLIV2"

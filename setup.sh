@@ -27,7 +27,12 @@ step "uv ${UV_VERSION} (installs Python)"
 if have uv; then
   echo "already installed: $(uv --version)"
 else
-  curl --proto '=https' --tlsv1.2 -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | env UV_NO_MODIFY_PATH=1 sh
+  # Downloaded whole, then run: piped straight to sh, a dropped connection could run half of it.
+  uv_installer="$(mktemp)"
+  curl --proto '=https' --tlsv1.2 -fLsS --retry 5 --retry-delay 3 --retry-connrefused -o "$uv_installer" \
+    "https://astral.sh/uv/${UV_VERSION}/install.sh"
+  env UV_NO_MODIFY_PATH=1 sh "$uv_installer"
+  rm -f "$uv_installer"
 fi
 
 step "Python ${PYTHON_VERSION}"
@@ -40,7 +45,7 @@ elif [[ "$(uname -s)" == "Darwin" ]]; then
   if have brew; then
     brew install awscli
   else
-    curl -fsSL -o /tmp/AWSCLIV2.pkg "https://awscli.amazonaws.com/AWSCLIV2.pkg"
+    curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused -o /tmp/AWSCLIV2.pkg "https://awscli.amazonaws.com/AWSCLIV2.pkg"
     echo "installing the AWS CLI for all users, which asks for your password"
     sudo installer -pkg /tmp/AWSCLIV2.pkg -target /
     rm -f /tmp/AWSCLIV2.pkg
@@ -49,7 +54,8 @@ else
   arch="$(uname -m)"   # x86_64 or aarch64
   work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
-  curl -fsSL -o "$work/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
+  curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused -o "$work/awscli.zip" \
+    "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
   if have unzip; then
     unzip -q "$work/awscli.zip" -d "$work"
   else

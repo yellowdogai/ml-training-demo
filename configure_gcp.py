@@ -266,13 +266,23 @@ def build_resources(zones: list[str], config: dict, project: str, namespace: str
     ]
 
 
+def show_password(password: str) -> None:
+    """A new keyring's password, printed once, as soon as it's made: not logged anywhere else
+    or written to a file, and shown before any later step can fail and lose it."""
+    log(f"  the keyring's password, which YellowDog can't show again. Save it in a password manager:\n"
+        f"    {password}")
+
+
 def apply(client, gcloud: Gcloud, config: dict, namespace: str, zones: list[str],
-          rotate_key: bool = False, keep_pool: bool = False) -> str | None:
-    """Steps 1 to 5, for the zones usable_zones found. Returns a new keyring's password, to show once."""
+          rotate_key: bool = False, keep_pool: bool = False, on_password=show_password) -> None:
+    """Steps 1 to 5, for the zones usable_zones found. A new keyring's password goes to
+    on_password at once."""
     log("1. service accounts")
     ensure_service_accounts(gcloud, config)
     log("2. YellowDog keyring")
     password = ensure_credential(client, gcloud, config, rotate_key)
+    if password:
+        on_password(password)
     log("3. firewall")
     ensure_firewall(gcloud, config)
     log("4. templates")
@@ -286,7 +296,6 @@ def apply(client, gcloud: Gcloud, config: dict, namespace: str, zones: list[str]
         log("  kept (--keep-pool)")
     else:
         replace_pool(client, config["pool"], namespace, config["target"]["worker_tag"], template_name(config))
-    return password
 
 
 # --- Teardown ---------------------------------------------------------------------------
@@ -354,11 +363,7 @@ def main() -> int:
 
         log(f"image {check_image(gcloud, config)}")
         zones = usable_zones(gcloud, config)
-        password = apply(client, gcloud, config, args.namespace, zones, args.rotate_key, args.keep_pool)
-        if password:
-            # Only here, once: not logged anywhere else or written to a file.
-            log(f"  the keyring's password, which YellowDog can't show again. Save it in a password manager:\n"
-                f"    {password}")
+        apply(client, gcloud, config, args.namespace, zones, args.rotate_key, args.keep_pool)
     finally:
         client.close()
     log("\ndone. Next: python train.py --cloud gcp")

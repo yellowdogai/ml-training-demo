@@ -1,7 +1,8 @@
 # Training ML models in any Cloud with YellowDog and PyTorch
 
 This example trains a PyTorch model on a cloud GPU and publishes it to Hugging Face,
-using [YellowDog](https://yellowdog.ai) to find the GPU, in **AWS or Google Cloud**.
+using [YellowDog](https://yellowdog.ai) to find the GPU, in **AWS or Google Cloud**, or in a
+**Kubernetes cluster** that YellowDog provisions in your AWS account.
 YellowDog tries a list of regions and zones in order and starts the instance in the
 first one with capacity. When the run ends, the instance is terminated, so you pay
 only while a task runs.
@@ -25,8 +26,8 @@ script put it. See [How switching clouds works](#how-switching-clouds-works).
 Set up one cloud or both. The steps below use AWS; [Or Google Cloud](#or-google-cloud)
 covers the other.
 
-`yd-training.ipynb` does the same in JupyterLab, in either cloud, with a live view of
-YellowDog finding a GPU (see [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab)).
+`yd-training.ipynb` does the same in JupyterLab, in either cloud or in a YCS cluster, with
+a live view of YellowDog finding a GPU (see [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab)).
 
 On the GPU node, the task:
 
@@ -305,6 +306,60 @@ python configure_gcp.py             # safe to re-run
   5. **A worker pool** with tag `yd-training-gcp` (`worker_tag` in `[clouds.gcp]`),
      the same scale-to-zero pool as on AWS, with the same `[pool]` settings.
 
+### Or a Kubernetes cluster, from YellowDog's cluster service
+
+YellowDog's cluster service (YCS) provisions an EKS cluster in your AWS account and
+lets `kubectl` reach it through YellowDog, so its API server has no public endpoint.
+`configure_ycs.py` asks YCS for one and runs the YellowDog agent in it, as in YellowDog's
+`yellowdog-agent` example. `train.py --cloud ycs` then sends the same task there, and
+the agent runs it as a pod on a GPU node. See [How the YCS cluster works](#how-the-ycs-cluster-works).
+
+```bash
+python configure_ycs.py --dry-run   # looks up the region; changes nothing
+python configure_ycs.py             # about 20 minutes the first time; safe to re-run
+python train.py --cloud ycs
+```
+
+- **Sign in to AWS** as someone who can manage IAM, VPCs and Lambda, as for `configure.py`.
+- **It costs money while it stands,** unlike the scale-to-zero pools: the EKS control
+  plane, a NAT gateway and a small node for the agent come to about $0.20 an hour.
+  GPU nodes bill only while a task runs. `python configure_ycs.py --teardown` removes it all.
+- **What it creates,** from `[ycs]` in `yd-training.toml`, in one region:
+  1. **IAM:** the roles EKS gives the cluster and its nodes, the connector-applier
+     Lambda's role, and an IAM user YCS works as, limited by `ycs/ycs-policy.json` to
+     those roles, the region's EKS clusters named `yd-*`, as YCS names them, so not
+     other clusters in the account, and the Lambda. Its access key goes in the
+     `yd-training` keyring.
+  2. **A VPC,** `yd-training-ycs`: private subnets for the cluster in zones offering the
+     GPU types, a NAT gateway for their outbound traffic, and a security group that is
+     the only way in to the API server, for the Lambda.
+  3. **The connector-applier Lambda,** from `ycs/connector-applier`, which YCS invokes to
+     install its connector in the new cluster.
+  4. **The cluster,** `yd-training`, through YCS: EKS Auto Mode.
+  5. **A configured worker pool,** tag `yd-training-ycs` (`worker_tag` in `[clouds.ycs]`),
+     which the agents in the cluster register with.
+  6. **In the cluster, through YellowDog:** a node pool for GPU instances, empty until a
+     task asks for a GPU, and the agent, in namespace `yd-training`.
+- **Nothing to build or find:** everything it uses is in this repository or a public
+  image, pinned by digest, so it pulls without a login:
+
+  | What | From |
+  |---|---|
+  | The connector-applier Lambda | `ycs/connector-applier`, packaged by `configure_ycs.py` with the libraries in its `requirements.lock`, checked by hash |
+  | The YellowDog agent | `yellowdogco/agent-public`, built from `ycs/agent/Dockerfile` |
+  | `pod-run`, the agent's configuration and metrics script | `ycs/agent`, put in the cluster as ConfigMaps |
+  | YellowDog's cluster connector | `yellowdogco/cluster-connector-public` |
+  | `kubectl`, for `pod-run` | `alpine/kubectl` |
+  | The task's pods | `nvidia/cuda` (base), which `run_task.sh` adds Python and PyTorch to |
+
+  The agent and connector images are built for amd64 only, so both are pinned to amd64
+  nodes; the task image is built for both. Each image's digest is in `[ycs]` in
+  `yd-training.toml`.
+- **Multi-node too:** `train.py --cloud ycs --nodes 2` runs a pod on each of two GPU
+  nodes in one zone. See [Multi-node in the YCS cluster](#multi-node-in-the-ycs-cluster).
+- **Or in the notebook:** choose **Kubernetes (YCS)** in step 1, and step 3's Apply does
+  what `configure_ycs.py` does. See [The demo notebook, in JupyterLab](#the-demo-notebook-in-jupyterlab).
+
 ## 3. Train
 
 ```bash
@@ -430,6 +485,35 @@ task drives over SSH. See [How the multi-node part works](#how-the-multi-node-pa
   with `--sweep`, and needs `--device cuda` (the default).
 - **In the notebook:** choose **2 nodes, close together** in step 4.
 
+#### Multi-node in the YCS cluster
+
+```bash
+python train.py --cloud ycs --nodes 2    # a pod on each of two GPU nodes, in one zone
+```
+
+The same training, with Kubernetes doing what the pool and SSH do on VMs. It is still
+one YellowDog task, which the cluster's agent runs as one pod per node, rank 0 and rank 1:
+
+- **No pool of its own, and no SSH.** The pods find each other by DNS, through a
+  headless Service made for the run: rank 1 meets rank 0 at
+  `<run>-0.<run>`. Each pod builds its own environment, and rank 0 serves rank 1 the
+  dataset, which rank 1 checks against its SHA-256. Rank 0 starts training once rank 1
+  has fetched it, so a slow GPU node for rank 1 (up to 25 minutes) doesn't time out
+  `torchrun`'s 10-minute wait for the other ranks.
+- **One zone, a node each.** The pods must share a zone and must not share a node.
+  Rank 0 starts first, and rank 1 once rank 0 has a node, so rank 1's node is found in
+  the same zone.
+- **Only rank 0 has the Hugging Face token.** Each pod's Secret holds the task's
+  environment, and rank 1's leaves the token out. Rank 0 evaluates and publishes.
+- **All or nothing.** If either pod fails or goes, even while the other still waits
+  for a node, `pod-run` stops the other and fails the task. Rank 1's output is in the task's output, marked `[rank 1]`; the log on Hugging
+  Face is rank 0's.
+- **It needs `[ycs] max_gpus` of 2 or more,** which caps the cluster's GPU nodes; run
+  `configure_ycs.py` after changing it.
+- **Closeness:** the nodes share a zone, but unlike the VM pools they aren't put in a
+  cluster placement group. The all-reduce timings in `metrics.json` show what that
+  costs.
+
 The model is far too small to need two GPUs: this shows the mechanics, which are
 the same for a model that does.
 
@@ -501,12 +585,13 @@ publishes nothing, if any of these fail:
 `yd-training.ipynb` does the whole demo from your browser, with buttons: choose a cloud,
 check, set up, train, see the results. It shows YellowDog searching for a GPU, live, then
 uses the published model. The notebook runs on your laptop and needs no GPU. Instead of
-`configure.py`, `configure_gcp.py` and `train.py`, you can use it from step 1 onwards.
+`configure.py`, `configure_gcp.py`, `configure_ycs.py` and `train.py`, you can use it from
+step 1 onwards.
 
-It works in AWS or Google Cloud, with no default: step 1 asks which. The set-up steps are
-that cloud's (they do what `configure.py` or `configure_gcp.py` does), and training is
-the same in both, as `train.py --cloud` is. It does single-node runs, 2-node runs and
-sweeps.
+It works on VMs in AWS or Google Cloud, or in a Kubernetes cluster from YellowDog's cluster
+service (YCS), with no default: step 1 asks which. The set-up steps are that choice's (they
+do what `configure.py`, `configure_gcp.py` or `configure_ycs.py` does), and training is the
+same for all, as `train.py --cloud` is. It does single-node runs, 2-node runs and sweeps.
 
 ### Start JupyterLab
 
@@ -529,22 +614,24 @@ actions need a button click.
 
 | Step | What you do | What happens |
 |---|---|---|
-| **1. Choose a cloud** | Click **AWS** or **Google Cloud** | The steps after this use that cloud. To switch, click the other and run them again |
-| **2. Check** | Run the cell. Fix anything marked ❌ (the fix is shown next to it), then run it again | Checks `.env`, your sign-in to the cloud (the AWS CLI, or gcloud and the project), the YellowDog CLI, your YellowDog key and your Hugging Face token |
-| **3. Set up** | Run the cell, read the plan and the yellow warnings, then click **Apply configuration** | Lists the usable AWS regions (on a map) or Google Cloud zones, and what will be created. Apply sets it up as the cloud's setup script does, multi-node templates included (about a minute). A new keyring's password is shown once: save it |
-| **4. Train** | Choose the epochs, seed, **1 node** or **2 nodes, close together**, and a **Quick** or **Busy** workload (2 minutes of training, for a fuller GPU chart in step 5), then click **Start training** | 1 node: starts one GPU in the first region or zone with capacity; the view shows zones turning red as YellowDog finds them full, green where the GPU starts. About 10 minutes. 2 nodes: starts a worker pool for the run, trains on both GPUs, then shuts the pool down. About 5 minutes |
-| **5. Results** | Run the cell once step 4 says COMPLETED | Shows test RMSE, R², the cloud, zone, GPU and number of nodes; for a 2-node run, the all-reduce latency and bandwidth between the nodes. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log, and charts each node's GPU and CPU use during the run, from YellowDog's metrics |
+| **1. Choose where** | Click **AWS**, **Google Cloud** or **Kubernetes (YCS)** | The steps after this use that choice. To switch, click another and run them again |
+| **2. Check** | Run the cell. Fix anything marked ❌ (the fix is shown next to it), then run it again | Checks `.env`, your sign-in to the cloud (the AWS CLI, also for YCS, or gcloud and the project), the YellowDog CLI, your YellowDog key and your Hugging Face token |
+| **3. Set up** | Run the cell, read the plan and the yellow warnings, then click **Apply configuration** | Lists the usable AWS regions (on a map) or Google Cloud zones, or for YCS the cluster's network and any cluster already there, and what will be created. Apply sets it up as the setup script does, multi-node included: about a minute for VMs, about 20 minutes for a new YCS cluster. A new keyring's password is shown once: save it |
+| **4. Train** | Choose the epochs, seed, **1 node** or **2 nodes** (close together on VMs, in one zone in YCS), and a **Busy** workload (the default: 2 minutes of training, so step 5's chart shows the GPUs at work) or a **Quick** one (seconds), then click **Start training** | 1 node: starts one GPU in the first region or zone with capacity; the view shows zones turning red as YellowDog finds them full, green where the GPU starts. About 10 minutes. 2 nodes: starts a worker pool for the run, trains on both GPUs, then shuts the pool down. About 5 minutes. In YCS, the view shows the task's pods and the GPU nodes the cluster starts for them, about 10 minutes for either |
+| **5. Results** | Run the cell once step 4 says COMPLETED | Shows test RMSE, R², the cloud, zone, GPU and number of nodes; for a 2-node run, the all-reduce latency and bandwidth between the nodes. Then scores the published `model.onnx` on unseen data, charts predictions against actual values and maps the errors. Opens the run's log, and charts each node's GPU, CPU and RAM use during the run, from YellowDog's metrics (for YCS, each rank's GPU node), with a table of each node's peaks, averages and GPU energy. After a Quick run, it says why the chart shows little |
 | **Optional: sweep** | Tick the variants, then click **Start sweep** | Trains each variant on its own GPU in the chosen cloud and ranks them. Each publishes to its own branch, not `main` |
-| **Optional: clean up** | Tick the box, then click **Remove everything** | Removes everything step 3 set up in the chosen cloud, as `configure.py --teardown` or `configure_gcp.py --teardown` does |
+| **Optional: clean up** | Tick the box, then click **Remove everything** | Removes everything step 3 set up for the choice, as `configure.py --teardown`, `configure_gcp.py --teardown` or `configure_ycs.py --teardown` does. Do this for YCS when you've finished: its cluster bills while it stands |
 
 - **Step 5 works on its own,** without choosing a cloud. It shows the latest model
   published to `main`.
 - **Running variants side by side.** Set `max_nodes` under `[pool]` in
-  `yd-training.toml` to the number of variants, then click Apply in step 3 again.
-  Otherwise they run one after another.
+  `yd-training.toml` to the number of variants (for YCS, `agents` and `max_gpus` under
+  `[ycs]`), then click Apply in step 3 again. Otherwise they run one after another.
 - **Costs.** Each run or variant starts a node for about 10 minutes: a `g5.xlarge` at
   about $1.00 to $1.40 an hour on demand in AWS, depending on the region, or a
   `g2-standard-8` at about $0.85 in Google Cloud. A 2-node run starts two, for about 5.
+  In YCS, a GPU node costs about $0.55 to $1.20 an hour, by type, plus about $0.20 an
+  hour for the cluster while it stands.
 - **Stopping the live view doesn't cancel the run.** Stopping step 4 (**Kernel >
   Interrupt**) only stops the view; the run carries on in the cloud. To cancel it,
   use `yd wr cancel`. A 2-node run's worker pool then shuts itself down 15 minutes
@@ -566,9 +653,9 @@ python train.py --cloud aws --epochs 60 --sweep '[{"learning-rate": 0.0003}, {"h
 ```
 
 **2. The notebook, headless.** `nbconvert` runs the notebook without a browser.
-`DEMO_CLOUD` chooses the cloud in step 1 (`aws` or `gcp`; it's required, as there's no
+`DEMO_CLOUD` chooses the cloud in step 1 (`aws`, `gcp` or `ycs`; it's required, as there's no
 default). `DEMO_AUTO=1` clicks Apply and Start training for you, `DEMO_NODES=2` makes
-that run a 2-node one, `DEMO_WORKLOAD=busy` makes it train for 2 minutes, and
+that run a 2-node one, `DEMO_WORKLOAD=quick` trains the small model for seconds rather than the busy one for 2 minutes, and
 `DEMO_SWEEP=1` also starts the sweep. Clean up is never
 automatic.
 
@@ -582,9 +669,14 @@ DEMO_CLOUD=aws DEMO_AUTO=1 jupyter nbconvert --to notebook --execute yd-training
 $env:DEMO_CLOUD = "aws"; $env:DEMO_AUTO = "1"; jupyter nbconvert --to notebook --execute yd-training.ipynb --output yd-training-run.ipynb --ExecutePreprocessor.timeout=2400
 ```
 
-- **It fails if any step fails,** including the training run, so it suits a scheduled
-  job or CI.
-- **Allow time:** the timeout covers the whole run, so allow at least 40 minutes.
+- **It fails if any step fails,** at that step, including a failed check or set-up and
+  the training run, so it suits a scheduled job or CI.
+- **Allow time:** the timeout applies to each cell. Training usually takes about 10
+  minutes, so 2400 seconds is usually enough. But when GPUs are scarce, a run may wait
+  for one: the notebook cancels it only after the task's time limit plus an hour (30
+  and 60 minutes, `--timeout-minutes` and `--wait-minutes` in `train.py`). For an
+  unattended job, allow 5600 so the notebook can cancel the run itself. A new `ycs`
+  cluster can take 40 minutes in step 3.
 - **Output:** the outputs are saved in `yd-training-run.ipynb`.
 
 **3. Your own Python.** The notebook calls functions in `train.py`, `multinode.py` and the setup scripts,
@@ -707,6 +799,80 @@ under `[clouds]`. Then, by any means, make a pool with its worker tag and a temp
 with its name: a setup script, the YellowDog CLI, or the portal. `train.py --cloud
 <name>` works straight away, because `--cloud` takes its choices from the file.
 
+## How the YCS cluster works
+
+```
+train.py --cloud ycs ──task──▶ YellowDog ──▶ agent pod ──kubectl──▶ task pod, on a GPU node
+                                  ▲               (EKS Auto Mode cluster, in a VPC of its own)
+configure_ycs.py ──kubectl──▶ YellowDog's proxy ◀──── connector pod, which dialled out
+```
+
+- **The task is the same.** `train.py` builds the usual bash task, then
+  `ycs_cluster.pod_task` turns it into one of task type `pod`, carrying its script and
+  environment, whether it wants a GPU, and how many nodes. The pod itself comes from
+  templates the cluster holds, not from the task. The image is a plain CUDA image, and
+  `run_task.sh` installs Python and PyTorch as it does on a VM.
+- **The agent** runs as in YellowDog's `yellowdog-agent` example: a deployment, with
+  kubectl copied in by an init container. It registers with a configured worker pool,
+  not a provisioned one: YellowDog doesn't start these nodes, so the pool's token is
+  what lets them in. Each agent pod has one worker, so `[ycs] agents` is how many tasks
+  run at once.
+- **Each task gets a pod,** from `ycs/agent/pod-run`, the agent's script for task type
+  `pod`. It puts the task's environment in a Secret named like the pod, so the
+  Hugging Face token is never in the pod's spec or on a command line. It creates the pod,
+  streams its output as the task's, and exits with the pod's exit code. Aborting the
+  task deletes the pod. The agent's pod owns the task's pods, Secrets and Service, so
+  if the agent's pod goes, Kubernetes deletes them too, and none trains on unwatched;
+  and the agent's pod is marked so that Auto Mode doesn't move it to consolidate nodes.
+  The example's `kubectl-run` can't do this: `kubectl run` can't ask for a GPU, or pass
+  on the task's environment.
+- **GPU nodes:** EKS Auto Mode's own node pools have no GPU instances, so
+  `configure_ycs.py` adds one, `yd-training-gpu`, for `[ycs] instance_types`, tainted so
+  that only pods asking for a GPU land there, capped at `max_gpus`, and emptied
+  `idle_node_minutes` after the last task.
+- **Reaching the cluster:** YCS makes the API server private. Once the cluster is
+  active, YCS invokes the connector-applier Lambda in your VPC, which installs a
+  connector that dials out to YellowDog. From then on, `kubectl` reaches the cluster
+  at `https://api.yellowdog.ai/cluster/<cluster id>/proxy`, with the bearer token
+  `yd_key_<base64 of YD_KEY:YD_SECRET>`. That is how `configure_ycs.py` applies the
+  manifests in `ycs_cluster.py`.
+- **The agent image** is `[ycs] agent_image`, built from `ycs/agent/Dockerfile`: the
+  current agent package (20.5.3), as the agent installer puts it on VMs, published as
+  `yellowdogco/agent-public` and pinned by digest. The older agent in YellowDog's
+  example (8.0.5) can no longer register: YellowDog refuses it with HTTP 403. To move
+  to a newer agent, build and push with `--build-arg AGENT_VERSION=...`, then set the
+  new digest in `agent_image`.
+- **Secrets stay out of images.** The image holds no token or configuration. The
+  worker pool token is in a Kubernetes Secret, which the agent gets as `YDA_TOKEN`,
+  and `application.yaml` only refers to it. Each task's Hugging Face token is in a
+  Secret of the task's own, deleted with its pod. The agent runs as an unprivileged
+  user, with no capabilities, and may only manage pods, their logs, Secrets, Services
+  and NetworkPolicies in its namespace. Task pods get no Kubernetes credentials at all.
+- **A task can't choose what its pods may do.** `pod-run` makes every pod from
+  templates in its ConfigMap, which `configure_ycs.py` writes: the image, the
+  service account (none), the Secret (the pod's own) and the resources are the
+  cluster's. A task chooses only GPU or not, and how many nodes, at most `max_gpus`.
+  So whoever can send a task to the pool can't use it to read the worker pool token
+  or another run's Hugging Face token. The namespace also enforces Kubernetes'
+  baseline Pod Security, so no pod in it can be privileged or use the node's network
+  or files.
+- **Task pods take no connections,** under a NetworkPolicy, except a multi-node run's
+  pods from each other, under a policy `pod-run` makes for the run. EKS Auto Mode
+  enforces them once its network policy controller is on, which `configure_ycs.py`
+  does. Checked on a live cluster: a run's pods reach each other, and no other pod
+  reaches them. Auto Mode's enforcement goes further than the policies say: with them
+  in place, other pods in the namespace take no connections either. Nothing there
+  needs to.
+- **Nothing is left running.** A task's pods stop at its time limit plus five
+  minutes (`activeDeadlineSeconds`), even if the agent that made them has gone, and
+  when an agent's next task starts, `pod-run` deletes any pods an earlier one left. A
+  task whose pods have no GPU node within `[ycs] pending_minutes` (15) fails, saying
+  why, rather than hold one node while it waits for another; an image that won't pull
+  fails it after five minutes of Kubernetes' retries.
+- **Where the agents register:** `[ycs] agent_url`, `https://api.yellowdog.ai`, as
+  the agent installer sets it. The SDK's `portal.yellowdog.ai/api` doesn't serve the
+  agent's API.
+
 ## How the multi-node part works
 
 1. **The cluster.** Each zone gets a compute source that asks for both nodes with
@@ -780,15 +946,50 @@ from `nvidia-smi`:
     `averageValue` of null.
 
   `node_metrics.py` does both, and step 5 of the notebook charts the results: each
-  node of the run, main and secondary, by GPU utilisation, GPU memory, GPU power and
-  CPU. The readings arrive in batches, so the last minute of a run can take a minute
-  to appear; the chart has a Refresh button.
+  node of the run, main and secondary, by GPU utilisation, GPU memory, GPU power, CPU
+  and RAM, then a table of each node's peaks and averages during the run, its GPU
+  energy and peak temperature. The API takes at most 10 metric names at a time, so
+  `node_metrics.py` asks in batches. GPU memory stays at a few percent whatever the
+  workload: the dataset is about 2 MB. The readings arrive in batches, so the last minute of a run can take a minute
+  to appear. Until it has, the chart reads them again by itself every 30 seconds, for
+  up to 5 minutes; a headless run waits for them before drawing, so the saved
+  notebook has them. The Refresh button reads them again at any time.
 
 **What this looked like on AWS while writing this guide:** a 2-node run in
 us-east-1 sent a reading every 15 seconds from both nodes. During the short training,
 the GPUs reached 50% and 100% utilisation, about 3% of their memory and 62 to 66 W,
 from about 59 W idle. Training this small model takes about 15 seconds, so only a
 reading or two catches it.
+
+### In the YCS cluster
+
+The YellowDog agent there is a pod of its own, on a small CPU node, while the training
+runs in the task's pods, on GPU nodes. Its own metrics script would measure the wrong
+machine, and it can't see the GPUs. So the task's pods measure their nodes, and the
+agent reports that:
+
+1. **Each task pod** (`run_task.sh`) reads its node's CPU and RAM use from `/proc`,
+   and its GPUs' with the same script the VMs install (`train.py` bundles it, taken
+   from `worker-userdata.sh`), every 15 seconds. It prints them as a line,
+   `@@yd-metrics name=value ...`, to the pod's output but not to the run's log, so
+   they don't reach the log on Hugging Face.
+2. **`pod-run`**, which follows the pods' output for the task's log, takes those lines
+   out and keeps each pod's latest in a file per rank in the agent pod.
+3. **The agent's metrics script** is replaced, by `ycs/agent/metrics.sh` mounted over
+   it from the cluster's ConfigMap: it reports rank 0's readings under the usual
+   names, and a 2-node run's rank 1 as `rank1-gpu-utilization-percentage` and so on.
+   Readings over a minute old are left out, and between tasks it reports nothing.
+   The cluster's `application.yaml` names the script (`yda.metrics.script-path`), as
+   the agent package's own configuration does: without it, the agent logs "no metrics
+   script path is configured" and sends nothing.
+4. **`node_metrics.py`** splits them by rank, and step 5 of the notebook charts each
+   rank's GPU node, as it does a VM run's main and secondary.
+
+The cluster's worker pool has `metricsEnabled` from `[metrics] enabled`. A configured
+pool can't change it, so `configure_ycs.py` (or Apply) replaces the pool when the
+setting changes, and the agent restarts with the new pool's token. Nothing new is
+allowed: the agent gets no exec into the task's pods, and the cluster needs no
+metrics server.
 
 ### Turning monitoring off
 
@@ -813,6 +1014,9 @@ The setting is read each time a pool is made:
 - **The standing single-node pools** pick it up when you re-run the cloud's setup
   script (`python configure.py` or `python configure_gcp.py`), or click Apply in the
   notebook, which replaces the pool.
+- **The YCS cluster** picks it up when you re-run `python configure_ycs.py` or click
+  Apply: its worker pool is replaced, and with monitoring off its agent keeps its own
+  metrics script and the task pods print no readings.
 
 Leaving the setting out is the same as `enabled = true`. Anything other than `true`
 or `false` stops the scripts with an error.
@@ -823,6 +1027,12 @@ or `false` stops the scripts with an error.
 setup.sh, setup.ps1  step 1: install Python 3.12, the AWS CLI, .venv and .env
 configure.py         step 2, AWS: AWS and YellowDog, from yd-training.toml's [aws]; --teardown removes it
 configure_gcp.py     step 2, Google Cloud: GCP and YellowDog, from [gcp]; --teardown removes it
+configure_ycs.py     step 2, a YCS cluster: IAM, a VPC, the Lambda, the cluster and its agent, from [ycs]
+ycs_cluster.py       the YCS API, what runs in the cluster, and a task as a pod
+ycs/                 for the YCS cluster:
+  agent/               the agent's configuration; pod-run, its script for each task; metrics.sh, what it reports
+  connector-applier/   the Lambda YCS invokes to install its connector: YellowDog's, published here
+  ycs-policy.json      what YCS may do in your AWS account
 train.py             step 3: submits the training task (or a sweep, or --nodes 2) to --cloud, and follows it
 multinode.py         train.py --nodes 2: the run's pool, node types and node actions
 node_metrics.py      reads nodes' CPU, RAM and GPU metrics back from YellowDog, for the notebook's chart
@@ -904,6 +1114,18 @@ That removes the worker pools, the templates and compute sources, the firewall
 rule, the credential (and the keyring, if the AWS one isn't in it) and both service
 accounts.
 
+The YCS cluster is the one thing here that bills while idle. To remove it and what
+`configure_ycs.py` made around it:
+
+```bash
+python configure_ycs.py --teardown
+```
+
+That shuts down the worker pool, asks YCS to delete the cluster and waits until EKS
+has, then deletes the Lambda, the VPC, the roles, the credential and the IAM user. A
+deleted Lambda's network interfaces can take AWS 20 minutes or more to release, and
+the VPC can't go until they do, so it waits; if it gives up, run it again later.
+
 ## Security notes
 
 - **`HF_TOKEN` is set as an environment variable on the task.** It is stored with the
@@ -928,15 +1150,32 @@ accounts.
     secondary.
   - They reach the nodes through the pool's node actions, so they are stored with the
     pool in YellowDog, like `HF_TOKEN` is with the task. They only open the
-    secondary's port 2222, which only the other node can reach, and they end with the
-    pool.
+    secondary's port 2222, and they end with the pool. Only the run's own key gets in,
+    but other machines can reach the port: on AWS, any instance in the multi-node
+    security group, which other runs' nodes share; on Google Cloud's `default`
+    network, any VM in the network, through Google's `default-allow-internal` rule.
+    The same goes for torchrun's port, 29500, which takes no key, so a machine there
+    could join a run's training. Use a network of the runs' own for anything beyond
+    a demo.
   - So that the secondary's sshd will accept key logins, boot gives `yd-agent` a shell
     and an unlocked account with no password.
-  - On AWS, the multi-node security group admits nothing from outside the run's
-    nodes, even though the nodes may have public IPs.
+  - On AWS, the multi-node security group admits nothing from outside the group's
+    instances, even though the nodes may have public IPs.
   - On Google Cloud's `default` network, Google's own `default-allow-ssh` rule leaves
     port 22 open to the internet on every VM with a public IP. Use a network without
     it, or set `public_ip = false` with Cloud NAT, for anything beyond a demo.
+- **The YCS cluster.**
+  - YellowDog's connector, which lets `kubectl` reach the cluster through YellowDog,
+    is bound to `cluster-admin`. So anyone with your YellowDog key (`YD_KEY` and
+    `YD_SECRET`) can administer the cluster through the proxy. Keep the key as you
+    would a cluster admin's credentials.
+  - The connector's own token is in a Secret, not its Deployment, and the Lambda pins
+    the connector's image by digest (`[ycs] connector_digest`), whatever tag YCS asks
+    for. Both apply to clusters made from now on: `--replace-cluster` remakes one.
+  - Every image in the cluster is pinned by digest: the agent, the kubectl it runs,
+    and the CUDA image tasks run in, which gets `HF_TOKEN`.
+  - The cluster's API server is private, as YCS makes it, and reached only through
+    YellowDog. `configure_ycs.py` doesn't check this itself.
 - **Placement groups in the AWS policy** aren't limited by tag: the provisioner can
   create and delete any placement group in the account. A placement group holds no
   data, and one that instances are using can't be deleted.
@@ -947,5 +1186,7 @@ accounts.
 
 ## Licence
 
-The code is licensed under the [Apache License 2.0](LICENSE). The California Housing
+The code is licensed under the [Apache License 2.0](LICENSE). That includes
+`ycs/connector-applier`, YellowDog's connector applier, published here with YellowDog's
+permission. The California Housing
 dataset in `dataset/` is from its original authors; see [dataset/README.md](dataset/README.md).
