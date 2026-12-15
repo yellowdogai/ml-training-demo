@@ -88,8 +88,11 @@ def aws(*args: str, region: str | None = None):
     command = ["aws", "--output", "json", *(["--region", region] if region else []), *args]
     result = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "AWS_PAGER": ""})
     if result.returncode != 0:
-        lines = result.stderr.strip().splitlines()
-        raise RuntimeError(lines[-1] if lines else f"aws {' '.join(args[:2])} failed")
+        # The error line, not just the last: AWS CLI v2 follows it with "Additional error
+        # details:" and fields such as "clusterName: ...", which callers can't match on.
+        lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        errors = [line for line in lines if "An error occurred" in line]
+        raise RuntimeError(" ".join(errors or lines[-1:]) or f"aws {' '.join(args[:2])} failed")
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
